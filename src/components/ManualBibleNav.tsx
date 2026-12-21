@@ -292,7 +292,7 @@ export const ManualBibleNav: React.FC<ManualBibleNavProps> = ({
   return (
     <section
       aria-label="Manual Bible Navigation"
-      className="rounded-xl border border-charcoal-750 bg-charcoal-900 overflow-hidden"
+      className="shrink-0 rounded-xl border border-charcoal-750 bg-charcoal-900 overflow-hidden"
     >
       {/* Header + Database Readiness Status */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-charcoal-750 px-4 py-2.5">

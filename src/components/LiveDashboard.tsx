@@ -1102,7 +1102,7 @@ export const LiveDashboard: React.FC = () => {
         {/* ==================== CENTRE PANEL: LIVE TRANSCRIPT & AI SCRIPTURE QUEUE ==================== */}
         <main className="flex flex-col gap-4 bg-obsidian p-4 lg:col-span-5 lg:max-h-[calc(100vh-3.35rem)] lg:overflow-y-auto">
           {/* Live Transcript Panel */}
-          <section className="rounded-xl border border-charcoal-750 bg-charcoal-900 overflow-hidden">
+          <section className="shrink-0 rounded-xl border border-charcoal-750 bg-charcoal-900 overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-charcoal-750 px-4 py-2.5">
               <div className="flex items-center gap-2">
                 <Radio className={`h-3.5 w-3.5 ${isListening && !isPaused ? 'text-emerald-400 animate-pulse' : 'text-slate-500'}`} />
@@ -1190,7 +1190,7 @@ export const LiveDashboard: React.FC = () => {
           </section>
 
           {/* Dedicated Scripture Detection Queue */}
-          <section className="flex flex-1 flex-col rounded-xl border border-charcoal-750 bg-charcoal-900 overflow-hidden">
+          <section className="flex shrink-0 flex-col rounded-xl border border-charcoal-750 bg-charcoal-900 overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-charcoal-750 px-4 py-2.5">
               <div className="flex items-center gap-2">
                 <Sparkles className="h-3.5 w-3.5 text-purple-400" />
@@ -1214,7 +1214,7 @@ export const LiveDashboard: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+            <div className="min-h-[150px] max-h-[320px] overflow-y-auto p-3 space-y-2.5">
               {queue.length === 0 ? (
                 <div className="flex h-48 flex-col items-center justify-center rounded-xl border border-dashed border-charcoal-700 text-center px-6">
                   <Sparkles className="mb-2 h-6 w-6 text-indigo-400/60" />
