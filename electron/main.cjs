@@ -1,0 +1,274 @@
+const { app, BrowserWindow, ipcMain, screen, session, desktopCapturer, safeStorage } = require('electron');
+const path = require('node:path');
+const fs = require('node:fs');
+
+// Keep a single instance running for church media computers
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+}
+
+let mainWindow = null;
+let projectorWindow = null;
+let lastLiveState = null;
+
+function getConfigFile() {
+  return path.join(app.getPath('userData'), 'churchflow-ai-config.json');
+}
+
+function readConfig() {
+  try {
+    const file = getConfigFile();
+    if (!fs.existsSync(file)) return {};
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const decrypt = (val) => {
+      if (!val) return '';
+      if (raw._encrypted && safeStorage.isEncryptionAvailable()) {
+        try {
+          return safeStorage.decryptString(Buffer.from(val, 'base64'));
+        } catch {
+          return '';
+        }
+      }
+      return val;
+    };
+    return {
+      deepgramApiKey: decrypt(raw.deepgramApiKey),
+      openAiApiKey: decrypt(raw.openAiApiKey),
+      openAiBaseUrl: raw.openAiBaseUrl || 'https://api.openai.com/v1',
+      openAiModel: raw.openAiModel || 'gpt-4o-mini',
+    };
+  } catch {
+    return {};
+  }
+}
+
+function writeConfig(cfg) {
+  const canEncrypt = safeStorage.isEncryptionAvailable();
+  const enc = (val) => {
+    if (!val) return '';
+    return canEncrypt ? safeStorage.encryptString(val).toString('base64') : val;
+  };
+  const payload = {
+    _encrypted: canEncrypt,
+    deepgramApiKey: enc(cfg.deepgramApiKey),
+    openAiApiKey: enc(cfg.openAiApiKey),
+    openAiBaseUrl: cfg.openAiBaseUrl || 'https://api.openai.com/v1',
+    openAiModel: cfg.openAiModel || 'gpt-4o-mini',
+  };
+  fs.writeFileSync(getConfigFile(), JSON.stringify(payload, null, 2), { mode: 0o600 });
+}
+
+function createMainWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1480,
+    height: 920,
+    minWidth: 1080,
+    minHeight: 700,
+    title: 'ChurchFlow AI — Real-Time Bible Detection & Projection',
+    backgroundColor: '#090b10',
+    icon: path.join(__dirname, 'assets', 'icon.png'),
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false, // Keep audio meter & STT responsive even when unfocused!
+    },
+  });
+
+  mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+    if (projectorWindow && !projectorWindow.isDestroyed()) {
+      projectorWindow.close();
+      projectorWindow = null;
+    }
+  });
+}
+
+function openProjectorOnDisplay(displayId) {
+  const allDisplays = screen.getAllDisplays();
+  const primary = screen.getPrimaryDisplay();
+  const target =
+    (typeof displayId === 'number' && allDisplays.find((d) => d.id === displayId)) ||
+    allDisplays.find((d) => d.id !== primary.id) ||
+    primary;
+
+  if (projectorWindow && !projectorWindow.isDestroyed()) {
+    projectorWindow.setBounds(target.bounds);
+    if (target.id !== primary.id) projectorWindow.setFullScreen(true);
+    projectorWindow.focus();
+    return target.id;
+  }
+
+  projectorWindow = new BrowserWindow({
+    x: target.bounds.x,
+    y: target.bounds.y,
+    width: target.id !== primary.id ? target.bounds.width : 1280,
+    height: target.id !== primary.id ? target.bounds.height : 720,
+    fullscreen: target.id !== primary.id,
+    frame: target.id === primary.id,
+    backgroundColor: '#000000',
+    title: 'ChurchFlow AI — Projector Output',
+    icon: path.join(__dirname, 'assets', 'icon.png'),
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  projectorWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), { hash: '/output' });
+
+  projectorWindow.webContents.on('did-finish-load', () => {
+    if (lastLiveState && projectorWindow && !projectorWindow.isDestroyed()) {
+      projectorWindow.webContents.send('churchflow:live-state', lastLiveState);
+    }
+  });
+
+  projectorWindow.on('closed', () => {
+    projectorWindow = null;
+  });
+  return target.id;
+}
+
+app.whenReady().then(() => {
+  // Automatically allow microphone / audio input permissions for this single-operator local desktop app
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+    if (permission === 'media' || permission === 'display-capture' || permission === 'audioCapture') {
+      callback(true);
+      return;
+    }
+    callback(false);
+  });
+
+  // Enable system audio loopback via desktopCapturer when requested
+  if (session.defaultSession.setDisplayMediaRequestHandler) {
+    session.defaultSession.setDisplayMediaRequestHandler((_request, callback) => {
+      desktopCapturer.getSources({ types: ['screen'] }).then((sources) => {
+        if (sources[0]) {
+          callback({ video: sources[0], audio: 'loopback' });
+        } else {
+          callback({});
+        }
+      }).catch(() => callback({}));
+    });
+  }
+
+  createMainWindow();
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
+  });
+});
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});
+
+// ================= IPC BRIDGE =================
+ipcMain.handle('churchflow:get-displays', () => {
+  const primaryId = screen.getPrimaryDisplay().id;
+  return screen.getAllDisplays().map((d) => ({
+    id: d.id,
+    label: d.label || `Display ${d.id}`,
+    bounds: d.bounds,
+    isPrimary: d.id === primaryId,
+  }));
+});
+
+ipcMain.handle('churchflow:open-projector', (_ev, displayId) => {
+  const id = openProjectorOnDisplay(displayId);
+  return { ok: true, displayId: id };
+});
+
+ipcMain.handle('churchflow:close-projector', () => {
+  if (projectorWindow && !projectorWindow.isDestroyed()) {
+    projectorWindow.close();
+    projectorWindow = null;
+  }
+  return { ok: true };
+});
+
+ipcMain.on('churchflow:send-live-state', (_ev, state) => {
+  lastLiveState = state;
+  if (projectorWindow && !projectorWindow.isDestroyed()) {
+    projectorWindow.webContents.send('churchflow:live-state', state);
+  }
+});
+
+ipcMain.handle('churchflow:get-system-audio-sources', async () => {
+  const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
+  return sources.map((s) => ({ id: s.id, name: s.name }));
+});
+
+ipcMain.handle('churchflow:get-ai-status', () => {
+  const cfg = readConfig();
+  return {
+    hasDeepgramKey: Boolean(cfg.deepgramApiKey),
+    hasOpenAiKey: Boolean(cfg.openAiApiKey),
+    openAiModel: cfg.openAiModel || 'gpt-4o-mini',
+    mode: 'desktop-ipc',
+  };
+});
+
+ipcMain.handle('churchflow:save-ai-config', (_ev, incoming) => {
+  const existing = readConfig();
+  const next = {
+    deepgramApiKey: incoming?.deepgramApiKey || existing.deepgramApiKey || '',
+    openAiApiKey: incoming?.openAiApiKey || existing.openAiApiKey || '',
+    openAiBaseUrl: (incoming?.openAiBaseUrl || existing.openAiBaseUrl || 'https://api.openai.com/v1').replace(/\/$/, ''),
+    openAiModel: incoming?.openAiModel || existing.openAiModel || 'gpt-4o-mini',
+  };
+  writeConfig(next);
+  return {
+    hasDeepgramKey: Boolean(next.deepgramApiKey),
+    hasOpenAiKey: Boolean(next.openAiApiKey),
+    openAiModel: next.openAiModel,
+    mode: 'desktop-ipc',
+  };
+});
+
+ipcMain.handle('churchflow:deepgram-token', () => {
+  const cfg = readConfig();
+  if (!cfg.deepgramApiKey) {
+    return { error: 'No Deepgram API key configured. Open Settings → AI Keys to enter your key.' };
+  }
+  return { apiKey: cfg.deepgramApiKey };
+});
+
+ipcMain.handle('churchflow:analyze-semantic', async (_ev, payload) => {
+  const cfg = readConfig();
+  if (!cfg.openAiApiKey) return { suggestions: [] };
+  try {
+    const prompt = `You are a real-time church Bible reference assistant. Analyze the pastor's latest spoken sentence using prior context. Return ONLY JSON: {"suggestions":[{"reference":"Book Ch:V1-V2","confidence":0-100,"type":"exact_reference"|"exact_quotation"|"bible_story"|"semantic_match"|"related_teaching","reason":"short reason"}]}. Never invent references. Prefer books: ${(payload.availableBooks || []).join(', ')}.`;
+    const resp = await fetch(`${cfg.openAiBaseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.openAiApiKey}`,
+      },
+      body: JSON.stringify({
+        model: cfg.openAiModel || 'gpt-4o-mini',
+        temperature: 0.1,
+        response_format: { type: 'json_object' },
+        messages: [
+          { role: 'system', content: prompt },
+          {
+            role: 'user',
+            content: `Recent context:\n${(payload.context || []).join('\n')}\n\nLatest sentence:\n"${payload.sentence}"`,
+          },
+        ],
+      }),
+    });
+    if (!resp.ok) return { suggestions: [] };
+    const data = await resp.json();
+    const json = JSON.parse(data.choices?.[0]?.message?.content || '{}');
+    return { suggestions: Array.isArray(json.suggestions) ? json.suggestions.slice(0, 5) : [] };
+  } catch {
+    return { suggestions: [] };
+  }
+});

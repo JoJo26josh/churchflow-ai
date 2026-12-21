@@ -1,0 +1,1735 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Mic,
+  MicOff,
+  Pause,
+  Play,
+  Square,
+  RefreshCw,
+  Volume2,
+  VolumeX,
+  Search,
+  Plus,
+  ExternalLink,
+  Palette,
+  BookOpen,
+  Settings,
+  Download,
+  Lock,
+  Unlock,
+  Trash2,
+  ChevronUp,
+  ChevronDown,
+  Eye,
+  EyeOff,
+  Monitor,
+  AlertTriangle,
+  Sparkles,
+  Send,
+  History,
+  CheckCircle2,
+  Radio,
+  Laptop,
+  Activity,
+} from 'lucide-react';
+import {
+  DEFAULT_PREFERENCES,
+  deleteCustomTheme,
+  getDbStatus,
+  getPreferences,
+  initBibleDb,
+  listHistory,
+  listThemes,
+  listTranslations,
+  loadFullKjvBible,
+  lookupScriptureGroup,
+  recordHistory,
+  savePreferences,
+  saveTheme,
+  searchBibleVerses,
+  stepScripturePosition,
+  subscribeDbStatus,
+} from '../services/bibleDb';
+import {
+  AudioInputEngine,
+  isSystemAudioCaptureSupported,
+  requestMicrophonePermission,
+  type AudioDeviceOption,
+  type AudioTelemetry,
+} from '../engines/audioInputEngine';
+import { SpeechRecognitionEngine, isWebSpeechSupported } from '../engines/speechRecognitionEngine';
+import { analyzeTranscriptUtterance } from '../engines/semanticSearchEngine';
+import {
+  getDefaultLiveOutputState,
+  openProjectorDisplay,
+  publishLiveOutput,
+} from '../engines/presentationEngine';
+import { BIBLE_BOOKS } from '../lib/bibleData';
+import type {
+  AiProviderStatus,
+  AppPreferences,
+  BibleDbStatus,
+  BibleTranslation,
+  BibleVerse,
+  DesktopDisplayInfo,
+  DetectionStatus,
+  DetectionType,
+  HistoryEntry,
+  LiveOutputState,
+  QueueItem,
+  ScriptureGroup,
+  ScriptureTheme,
+  SpeechProviderId,
+  TranscriptSegment,
+} from '../types/app';
+import { SlideCanvas } from './SlideCanvas';
+import { ManualBibleNav } from './ManualBibleNav';
+import { ThemeEditorModal } from './ThemeEditorModal';
+import { TranslationsModal } from './TranslationsModal';
+import { SettingsModal } from './SettingsModal';
+import { Logo } from './Logo';
+import { useToast } from '../context/ToastContext';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+}
+
+const DETECTION_BADGE: Record<DetectionType, { label: string; cls: string }> = {
+  exact_reference: { label: 'EXACT REF', cls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' },
+  exact_quotation: { label: 'QUOTATION', cls: 'border-sky-500/40 bg-sky-500/15 text-sky-300' },
+  bible_story: { label: 'BIBLE STORY', cls: 'border-purple-500/40 bg-purple-500/15 text-purple-300' },
+  semantic_match: { label: 'SEMANTIC', cls: 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300' },
+  related_teaching: { label: 'TEACHING', cls: 'border-amber-500/40 bg-amber-500/15 text-amber-300' },
+};
+
+const STATUS_META: Record<DetectionStatus, { label: string; dot: string; cls: string }> = {
+  idle: { label: 'STANDBY', dot: 'bg-slate-500', cls: 'border-charcoal-600 bg-charcoal-850 text-slate-300' },
+  listening: { label: 'LISTENING', dot: 'bg-emerald-400 animate-pulse', cls: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300' },
+  transcribing: { label: 'TRANSCRIBING', dot: 'bg-sky-400 animate-pulse', cls: 'border-sky-500/40 bg-sky-500/10 text-sky-300' },
+  searching: { label: 'SEARCHING BIBLE', dot: 'bg-indigo-400 animate-pulse', cls: 'border-indigo-500/40 bg-indigo-500/10 text-indigo-300' },
+  detected: { label: 'SCRIPTURE DETECTED', dot: 'bg-purple-400', cls: 'border-purple-500/40 bg-purple-500/15 text-purple-200' },
+  waiting: { label: 'WAITING APPROVAL', dot: 'bg-amber-400', cls: 'border-amber-500/40 bg-amber-500/10 text-amber-200' },
+  paused: { label: 'PAUSED', dot: 'bg-amber-400', cls: 'border-amber-500/35 bg-amber-500/10 text-amber-300' },
+  interrupted: { label: 'CONNECTION LOST', dot: 'bg-red-500 animate-tally', cls: 'border-red-500/45 bg-red-500/15 text-red-200' },
+};
+
+const TEST_PROMPTS = [
+  { label: 'John 3:16', line: 'Turn your Bibles to John three sixteen.' },
+  { label: 'Baptism', line: 'When Jesus came to the Jordan River, John baptized Him.' },
+  { label: 'David & Goliath', line: 'A young shepherd boy defeated a giant because he trusted in God.' },
+  { label: 'Storm', line: 'The disciples were frightened when the storm came, but Jesus commanded the wind and the sea to be still.' },
+  { label: 'Good Samaritan', line: 'He helped a wounded stranger when others passed by and ignored him.' },
+  { label: 'Rom 8:28', line: 'Remember what Paul wrote in Romans eight twenty-eight.' },
+];
+
+export const LiveDashboard: React.FC = () => {
+  const { notify } = useToast();
+
+  // Core engines (single stable refs)
+  const audioEngineRef = useRef<AudioInputEngine | null>(null);
+  const sttEngineRef = useRef<SpeechRecognitionEngine | null>(null);
+  if (!audioEngineRef.current) audioEngineRef.current = new AudioInputEngine();
+  if (!sttEngineRef.current) sttEngineRef.current = new SpeechRecognitionEngine();
+
+  // App data & preferences
+  const [ready, setReady] = useState(false);
+  const [prefs, setPrefs] = useState<AppPreferences>(DEFAULT_PREFERENCES);
+  const [translations, setTranslations] = useState<BibleTranslation[]>([]);
+  const [themes, setThemes] = useState<ScriptureTheme[]>([]);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [aiStatus, setAiStatus] = useState<AiProviderStatus | null>(null);
+  const [displays, setDisplays] = useState<DesktopDisplayInfo[]>([]);
+  const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+
+  // Audio state
+  const [devices, setDevices] = useState<AudioDeviceOption[]>([]);
+  const [telemetry, setTelemetry] = useState<AudioTelemetry>({
+    rms: 0,
+    peak: 0,
+    db: -60,
+    clipping: false,
+    connected: false,
+    deviceLabel: '',
+  });
+  const [audioTesting, setAudioTesting] = useState(false);
+  const [audioSourceMode, setAudioSourceMode] = useState<'device' | 'system-audio'>('device');
+  const [isListening, setIsListening] = useState(false);
+  const [isPaused, setIsPaused] = useState(false);
+  const [status, setStatus] = useState<DetectionStatus>('idle');
+  const [engineNotice, setEngineNotice] = useState<string | null>(null);
+
+  // Transcript & Queue
+  const [segments, setSegments] = useState<TranscriptSegment[]>([]);
+  const [partialText, setPartialText] = useState('');
+  const [manualUtterance, setManualUtterance] = useState('');
+  const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [processedSentencesRef] = useState(() => new Set<string>());
+  const contextRef = useRef<string[]>([]);
+
+  // Staged Preview & Live Output
+  const [staged, setStaged] = useState<LiveOutputState['scripture']>(null);
+  const [liveState, setLiveState] = useState<LiveOutputState>(() => getDefaultLiveOutputState());
+
+  // Manual Bible Search
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchBook, setSearchBook] = useState('');
+  const [searchResults, setSearchResults] = useState<BibleVerse[]>([]);
+
+  // Bible Database readiness & Desktop package availability
+  const [dbStatus, setDbStatus] = useState<BibleDbStatus>(() => getDbStatus());
+  const [desktopZipAvailable, setDesktopZipAvailable] = useState(false);
+
+  // Modals
+  const [showThemes, setShowThemes] = useState(false);
+  const [showTranslations, setShowTranslations] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
+
+  const isDesktop = Boolean(window.churchflowDesktop);
+  const systemAudioSupported = isSystemAudioCaptureSupported();
+  const activeTheme = useMemo(
+    () => themes.find((t) => t.id === prefs.activeThemeId) || themes[0] || liveState.theme,
+    [themes, prefs.activeThemeId, liveState.theme]
+  );
+
+  // Keep latest refs for async callbacks
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const activeThemeRef = useRef(activeTheme);
+  activeThemeRef.current = activeTheme;
+  const liveStateRef = useRef(liveState);
+  liveStateRef.current = liveState;
+  const queueRef = useRef(queue);
+  queueRef.current = queue;
+
+  const refreshAiStatus = useCallback(async () => {
+    try {
+      if (window.churchflowDesktop) {
+        const st = await window.churchflowDesktop.getAiStatus();
+        setAiStatus(st);
+        const ds = await window.churchflowDesktop.getDisplays();
+        setDisplays(ds);
+      } else {
+        const [aiRes, healthRes] = await Promise.all([
+          fetch('/api/ai/status').catch(() => null),
+          fetch('/api/health').catch(() => null),
+        ]);
+        if (aiRes && aiRes.ok) setAiStatus(await aiRes.json());
+        else setAiStatus({ hasDeepgramKey: false, hasOpenAiKey: false, openAiModel: 'gpt-4o-mini', mode: 'offline-only' });
+        if (healthRes && healthRes.ok) {
+          const h = await healthRes.json();
+          setDesktopZipAvailable(Boolean(h.desktopZipAvailable));
+        } else {
+          setDesktopZipAvailable(false);
+        }
+      }
+    } catch {
+      setAiStatus({ hasDeepgramKey: false, hasOpenAiKey: false, openAiModel: 'gpt-4o-mini', mode: 'offline-only' });
+      setDesktopZipAvailable(false);
+    }
+  }, []);
+
+  const refreshDevices = useCallback(async () => {
+    if (!audioEngineRef.current) return;
+    try {
+      const list = await audioEngineRef.current.enumerateInputs();
+      setDevices(list);
+    } catch {
+      // ignore if permission not granted yet
+    }
+  }, []);
+
+  const reloadDbMeta = useCallback(async () => {
+    const [tr, th, hi] = await Promise.all([listTranslations(), listThemes(), listHistory(15)]);
+    setTranslations(tr);
+    setThemes(th);
+    setHistory(hi);
+  }, []);
+
+  // Boot offline IndexedDB, full 31,102-verse KJV, themes, preferences, and devices immediately (NO LOGIN!)
+  useEffect(() => {
+    let mounted = true;
+    const unsubDb = subscribeDbStatus((st) => {
+      if (mounted) setDbStatus(st);
+    });
+    (async () => {
+      await initBibleDb();
+      const [p, tr, th, hi] = await Promise.all([
+        getPreferences(),
+        listTranslations(),
+        listThemes(),
+        listHistory(15),
+      ]);
+      if (!mounted) return;
+      setPrefs(p);
+      setTranslations(tr);
+      setThemes(th);
+      setHistory(hi);
+      // Recover last selected scripture into Staged Preview after refresh
+      const initialGrp = await lookupScriptureGroup(
+        p.defaultTranslation,
+        p.navBook || 'Genesis',
+        p.navChapter || 13,
+        p.navVerse || 1
+      );
+      if (initialGrp && mounted) {
+        setStaged({
+          reference: initialGrp.reference,
+          translation: initialGrp.translation,
+          text: initialGrp.text,
+          book: initialGrp.book,
+          chapter: initialGrp.chapter,
+          verseStart: initialGrp.verseStart,
+          verseEnd: initialGrp.verseEnd,
+        });
+      }
+      const chosenTheme = th.find((t) => t.id === p.activeThemeId) || th[0];
+      const initialLive: LiveOutputState = {
+        scripture: null,
+        theme: chosenTheme,
+        isLive: false,
+        isBlanked: false,
+        blankMode: 'black',
+        updatedAt: Date.now(),
+      };
+      setLiveState(initialLive);
+      publishLiveOutput(initialLive);
+      setReady(true);
+      refreshDevices();
+      refreshAiStatus();
+    })();
+
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPrompt(e as BeforeInstallPromptEvent);
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+
+    return () => {
+      mounted = false;
+      unsubDb();
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      sttEngineRef.current?.stop();
+      audioEngineRef.current?.stop();
+    };
+  }, [refreshDevices, refreshAiStatus]);
+
+  // Fast manual Bible search
+  useEffect(() => {
+    if (!ready) return;
+    let active = true;
+    searchBibleVerses(prefs.defaultTranslation, searchQuery, searchBook || undefined, 24).then((res) => {
+      if (active) setSearchResults(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, [ready, prefs.defaultTranslation, searchQuery, searchBook, translations]);
+
+  const updatePrefs = useCallback(async (patch: Partial<AppPreferences>) => {
+    const saved = await savePreferences(patch);
+    setPrefs(saved);
+  }, []);
+
+  const pushLiveScripture = useCallback(
+    async (
+      scripture: LiveOutputState['scripture'],
+      opts?: { blanked?: boolean; live?: boolean; themeOverride?: ScriptureTheme }
+    ) => {
+      const next: LiveOutputState = {
+        scripture,
+        theme: opts?.themeOverride || activeThemeRef.current,
+        isLive: opts?.live ?? Boolean(scripture),
+        isBlanked: opts?.blanked ?? false,
+        blankMode: liveStateRef.current.blankMode,
+        updatedAt: Date.now(),
+      };
+      setLiveState(next);
+      publishLiveOutput(next);
+      if (scripture && (opts?.live ?? true)) {
+        await recordHistory({
+          reference: scripture.reference,
+          translation: scripture.translation,
+          text: scripture.text,
+        });
+        setHistory(await listHistory(15));
+      }
+    },
+    []
+  );
+
+  // Process a finalized spoken sentence through Reference Detection + Semantic Bible Search
+  const processUtterance = useCallback(
+    async (rawText: string) => {
+      const text = rawText.trim();
+      if (!text) return;
+      const normKey = text.toLowerCase();
+      if (processedSentencesRef.has(normKey)) {
+        // Still allow re-processing if user manually triggers same line? Skip exact back-to-back dupes from STT
+        if (contextRef.current[contextRef.current.length - 1]?.toLowerCase() === normKey) return;
+      }
+      processedSentencesRef.add(normKey);
+
+      const segId = `seg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+      setStatus('searching');
+      const result = await analyzeTranscriptUtterance({
+        sentence: text,
+        recentContext: contextRef.current,
+        translationCode: prefsRef.current.defaultTranslation,
+        enableExternalAi: Boolean(aiStatus?.hasOpenAiKey),
+      });
+
+      contextRef.current = [...contextRef.current.slice(-7), text];
+      setSegments((prev) => [
+        ...prev.slice(-24),
+        { id: segId, text, isFinal: true, timestamp, highlights: result.highlights },
+      ]);
+
+      if (result.items.length === 0) {
+        setStatus(isListening ? 'listening' : 'idle');
+        return;
+      }
+
+      // Deduplicate against current queue (prevent duplicate suggestions)
+      const existingKeys = new Set(queueRef.current.map((q) => `${q.translation}::${q.reference}`.toLowerCase()));
+      const freshItems = result.items.filter((i) => !existingKeys.has(`${i.translation}::${i.reference}`.toLowerCase()));
+
+      if (freshItems.length > 0) {
+        setQueue((prev) => [...freshItems, ...prev].slice(0, 40));
+        setStaged((cur) => cur || {
+          reference: freshItems[0].reference,
+          translation: freshItems[0].translation,
+          text: freshItems[0].text,
+          book: freshItems[0].book,
+          chapter: freshItems[0].chapter,
+          verseStart: freshItems[0].verseStart,
+          verseEnd: freshItems[0].verseEnd,
+        });
+      }
+
+      // Automatic Mode: ONLY high-confidence Exact References may auto-display (never semantic guesses, never if locked!)
+      const top = result.items[0];
+      const hasLocked = queueRef.current.some((q) => q.locked);
+      if (
+        prefsRef.current.operatorMode === 'automatic' &&
+        top.detectionType === 'exact_reference' &&
+        top.confidence >= prefsRef.current.autoDisplayThreshold &&
+        !hasLocked
+      ) {
+        await pushLiveScripture({
+          reference: top.reference,
+          translation: top.translation,
+          text: top.text,
+          book: top.book,
+          chapter: top.chapter,
+          verseStart: top.verseStart,
+          verseEnd: top.verseEnd,
+        });
+        setStatus('detected');
+        notify(`Auto-displayed ${top.reference} (${top.confidence}%)`, 'success');
+      } else {
+        setStatus('waiting');
+      }
+    },
+    [aiStatus?.hasOpenAiKey, isListening, notify, processedSentencesRef, pushLiveScripture]
+  );
+
+  // Start real-time audio + STT pipeline
+  const handleStartListening = async (overrideMode?: 'device' | 'system-audio') => {
+    setEngineNotice(null);
+    const mode = overrideMode || audioSourceMode;
+    try {
+      // In manual mode, user tests utterances without mic permission if desired
+      if (prefs.speechProvider === 'manual' && mode === 'device') {
+        setIsListening(true);
+        setIsPaused(false);
+        setStatus('listening');
+        notify('Manual test mode active — type or click a sample spoken phrase below.', 'info');
+        return;
+      }
+
+      const { deviceLabel } = await audioEngineRef.current!.start(
+        {
+          deviceId: prefs.selectedDeviceId,
+          sourceMode: mode,
+          echoCancellation: prefs.echoCancellation,
+          noiseSuppression: prefs.noiseSuppression,
+          autoGainControl: prefs.autoGainControl,
+          monitorEnabled: prefs.monitorEnabled,
+        },
+        {
+          onTelemetry: (t) => setTelemetry(t),
+          onInterrupted: (reason) => {
+            setStatus('interrupted');
+            setEngineNotice(reason);
+          },
+        }
+      );
+      await refreshDevices();
+      setIsListening(true);
+      setIsPaused(false);
+      setStatus('listening');
+
+      // Start Speech Recognition provider
+      await sttEngineRef.current!.start(prefs.speechProvider, audioEngineRef.current!.getStream(), {
+        onPartial: (p) => {
+          setPartialText(p);
+          if (p) setStatus('transcribing');
+        },
+        onFinal: (finalChunk) => {
+          setPartialText('');
+          processUtterance(finalChunk);
+        },
+        onError: (msg) => {
+          setEngineNotice(msg);
+          notify(msg, 'error');
+        },
+        onStatus: (st) => {
+          if (st === 'active') setStatus('listening');
+          else if (st === 'reconnecting') setStatus('interrupted');
+        },
+      });
+      notify(`Listening via ${deviceLabel}`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to start audio input.';
+      setEngineNotice(msg);
+      setStatus('interrupted');
+      notify(msg, 'error');
+    }
+  };
+
+  const handlePauseToggle = () => {
+    if (!isListening) return;
+    const nextPaused = !isPaused;
+    setIsPaused(nextPaused);
+    sttEngineRef.current?.setPaused(nextPaused);
+    setStatus(nextPaused ? 'paused' : 'listening');
+  };
+
+  const handleStopListening = () => {
+    sttEngineRef.current?.stop();
+    audioEngineRef.current?.stop();
+    setIsListening(false);
+    setIsPaused(false);
+    setPartialText('');
+    setStatus('idle');
+    setEngineNotice(null);
+  };
+
+  const handleAudioTest = async () => {
+    if (!telemetry.connected) {
+      notify('Click Start Listening first to capture input levels and run the 2.5s signal test.', 'info');
+      return;
+    }
+    setAudioTesting(true);
+    try {
+      const res = await audioEngineRef.current!.runAudioTest(2500);
+      notify(
+        res.signalDetected
+          ? `Audio test passed — peak level ${res.peakDb} dBFS`
+          : `Low/no signal detected (${res.peakDb} dBFS). Check mic mute or USB mixer gain.`,
+        res.signalDetected ? 'success' : 'error'
+      );
+    } finally {
+      setAudioTesting(false);
+    }
+  };
+
+  const handleAddVerseToQueue = async (v: BibleVerse, displayNow = false) => {
+    const grp = await lookupScriptureGroup(v.translation, v.book, v.chapter, v.verse, v.verse);
+    if (!grp) return;
+    const item: QueueItem = {
+      id: `q-${grp.translation}-${grp.reference}`.toLowerCase().replace(/[^a-z0-9-]/g, '-'),
+      reference: grp.reference,
+      book: grp.book,
+      chapter: grp.chapter,
+      verseStart: grp.verseStart,
+      verseEnd: grp.verseEnd,
+      verseSpec: grp.verseSpec,
+      translation: grp.translation,
+      text: grp.text,
+      detectionType: 'exact_reference',
+      confidence: 100,
+      reason: 'Manually added by operator',
+      detectedAt: new Date().toISOString(),
+      locked: false,
+    };
+    setQueue((prev) => {
+      if (prev.some((q) => q.id === item.id)) return prev;
+      return [item, ...prev];
+    });
+    const scr = {
+      reference: item.reference,
+      translation: item.translation,
+      text: item.text,
+      book: item.book,
+      chapter: item.chapter,
+      verseStart: item.verseStart,
+      verseEnd: item.verseEnd,
+    };
+    setStaged(scr);
+    if (displayNow) {
+      await pushLiveScripture(scr);
+      notify(`Displayed ${item.reference}`, 'success');
+    } else {
+      notify(`Queued ${item.reference}`, 'success');
+    }
+  };
+
+  const handleStepVerse = async (delta: -1 | 1) => {
+    const current = liveState.scripture || staged || {
+      translation: prefs.defaultTranslation,
+      book: prefs.navBook || 'Genesis',
+      chapter: prefs.navChapter || 13,
+      verseStart: prefs.navVerse || 1,
+      verseEnd: prefs.navVerse || 1,
+    };
+    const grp = await stepScripturePosition(
+      current.translation,
+      current.book,
+      current.chapter,
+      current.verseStart,
+      current.verseEnd,
+      delta === 1 ? 'next-verse' : 'prev-verse'
+    );
+    if (!grp) {
+      notify(delta === 1 ? `Reached the end of ${current.translation}.` : `Already at the start of ${current.translation}.`, 'info');
+      return;
+    }
+    const nextScr = {
+      reference: grp.reference,
+      translation: grp.translation,
+      text: grp.text,
+      book: grp.book,
+      chapter: grp.chapter,
+      verseStart: grp.verseStart,
+      verseEnd: grp.verseEnd,
+    };
+    setStaged(nextScr);
+    updatePrefs({
+      navBook: grp.book,
+      navChapter: grp.chapter,
+      navVerse: grp.verseStart,
+    });
+    if (liveState.isLive) await pushLiveScripture(nextScr);
+  };
+
+  const handleQueueScriptureGroup = async (grp: ScriptureGroup, displayNow = false) => {
+    const item: QueueItem = {
+      id: `q-${grp.translation}-${grp.reference}`.toLowerCase().replace(/[^a-z0-9-]/g, '-'),
+      reference: grp.reference,
+      book: grp.book,
+      chapter: grp.chapter,
+      verseStart: grp.verseStart,
+      verseEnd: grp.verseEnd,
+      verseSpec: grp.verseSpec,
+      translation: grp.translation,
+      text: grp.text,
+      detectionType: 'exact_reference',
+      confidence: 100,
+      reason: 'Selected via Manual Bible Navigation',
+      detectedAt: new Date().toISOString(),
+      locked: false,
+    };
+    setQueue((prev) => (prev.some((q) => q.id === item.id) ? prev : [item, ...prev]));
+    const scr = {
+      reference: grp.reference,
+      translation: grp.translation,
+      text: grp.text,
+      book: grp.book,
+      chapter: grp.chapter,
+      verseStart: grp.verseStart,
+      verseEnd: grp.verseEnd,
+    };
+    setStaged(scr);
+    if (displayNow) {
+      await pushLiveScripture(scr);
+      notify(`Displayed ${grp.reference}`, 'success');
+    } else {
+      notify(`Added ${grp.reference} to Scripture Queue`, 'success');
+    }
+  };
+
+  const handleSwitchLiveTranslation = async (code: string) => {
+    await updatePrefs({ defaultTranslation: code });
+    if (liveState.scripture) {
+      const grp = await lookupScriptureGroup(
+        code,
+        liveState.scripture.book,
+        liveState.scripture.chapter,
+        liveState.scripture.verseStart,
+        liveState.scripture.verseEnd
+      );
+      if (grp) {
+        await pushLiveScripture({
+          reference: grp.reference,
+          translation: grp.translation,
+          text: grp.text,
+          book: grp.book,
+          chapter: grp.chapter,
+          verseStart: grp.verseStart,
+          verseEnd: grp.verseEnd,
+        });
+      }
+    }
+    notify(`Active translation switched to ${code}`, 'success');
+  };
+
+  const handleOpenProjector = async (displayId?: number) => {
+    const res = await openProjectorDisplay(displayId);
+    if (res.blocked) {
+      notify('Popup blocked by browser. Use the /#/output link to open in a new tab.', 'info');
+    } else if (res.usedNative) {
+      notify('Opened borderless Projector Window on display.', 'success');
+    }
+  };
+
+  const renderHighlightedTranscript = (seg: TranscriptSegment) => {
+    if (!seg.highlights.length) return seg.text;
+    const parts: React.ReactNode[] = [];
+    let cursor = 0;
+    const sorted = [...seg.highlights].sort((a, b) => a.start - b.start);
+    sorted.forEach((h, idx) => {
+      if (h.start > cursor) parts.push(seg.text.slice(cursor, h.start));
+      parts.push(
+        <mark
+          key={idx}
+          className="rounded bg-indigo-500/30 border border-indigo-400/40 px-1 text-indigo-100"
+          title={`Detected: ${h.label}`}
+        >
+          {seg.text.slice(h.start, h.end)}
+        </mark>
+      );
+      cursor = Math.max(cursor, h.end);
+    });
+    if (cursor < seg.text.length) parts.push(seg.text.slice(cursor));
+    return parts;
+  };
+
+  const stMeta = STATUS_META[status];
+  const meterPct = Math.min(100, Math.round(telemetry.rms * 100));
+
+  return (
+    <div className="flex min-h-screen flex-col bg-obsidian text-slate-100">
+      {/* Top Broadcast Control Bar */}
+      <header className="sticky top-0 z-30 flex flex-wrap items-center justify-between gap-2.5 border-b border-charcoal-750 bg-charcoal-900/95 px-4 py-2.5 backdrop-blur-md">
+        <div className="flex items-center gap-3">
+          <Logo size="sm" badge={isDesktop ? 'DESKTOP' : 'AI'} />
+          <div className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[10px] font-semibold tracking-wider ${stMeta.cls}`}>
+            <span className={`h-1.5 w-1.5 rounded-full ${stMeta.dot}`} />
+            {stMeta.label}
+          </div>
+          <div className="hidden xl:flex items-center gap-1 rounded-lg border border-charcoal-700 bg-charcoal-950 p-0.5 text-[11px]">
+            {(['assisted', 'automatic'] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => updatePrefs({ operatorMode: m })}
+                className={`rounded-md px-2.5 py-1 font-medium capitalize transition-colors ${
+                  prefs.operatorMode === m ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {m} Mode
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowTranslations(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-charcoal-600 bg-charcoal-850 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-charcoal-800 hover:text-white"
+          >
+            <BookOpen className="h-3.5 w-3.5 text-indigo-400" />
+            <span className="hidden sm:inline">Translations</span>
+            <span className="font-mono text-[10px] text-indigo-300">{prefs.defaultTranslation}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowThemes(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-charcoal-600 bg-charcoal-850 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-charcoal-800 hover:text-white"
+          >
+            <Palette className="h-3.5 w-3.5 text-purple-400" />
+            <span className="hidden sm:inline">Themes</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowSettings(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-charcoal-600 bg-charcoal-850 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-charcoal-800 hover:text-white"
+          >
+            <Settings className="h-3.5 w-3.5 text-slate-400" />
+            <span className="hidden sm:inline">Settings</span>
+          </button>
+
+          {!isDesktop && installPrompt && (
+            <button
+              type="button"
+              onClick={async () => {
+                await installPrompt.prompt();
+                setInstallPrompt(null);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25"
+              title="Install ChurchFlow AI as a standalone desktop app (PWA)"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Install App</span>
+            </button>
+          )}
+
+          {!isDesktop && desktopZipAvailable && (
+            <a
+              href="/api/download/desktop"
+              download="ChurchFlow-AI-Desktop-v2.0.0.zip"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-purple-400/35 bg-purple-500/15 px-2.5 py-1.5 text-xs font-medium text-purple-200 hover:bg-purple-500/25 hover:text-white"
+              title="Download Electron builder source package (Windows, macOS & Linux)"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">Desktop Kit</span>
+            </a>
+          )}
+
+          <button
+            type="button"
+            onClick={() => handleOpenProjector()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-accent-blue to-purple-600 px-3 py-1.5 text-xs font-semibold text-white hover:brightness-110"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            Projector
+          </button>
+        </div>
+      </header>
+
+      {/* Main 3-Panel Broadcast Studio */}
+      <div className="grid flex-1 grid-cols-1 gap-0 lg:grid-cols-12 min-h-0">
+        {/* ==================== LEFT PANEL: AUDIO & BIBLE CONTROLS ==================== */}
+        <aside className="flex flex-col gap-4 border-b border-charcoal-750 bg-charcoal-900/80 p-4 lg:col-span-3 lg:border-b-0 lg:border-r lg:max-h-[calc(100vh-3.35rem)] lg:overflow-y-auto">
+          {/* Audio Input & AI Listening Controls */}
+          <section className="rounded-xl border border-charcoal-750 bg-charcoal-850 p-3.5 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5">
+                <Mic className="h-3.5 w-3.5 text-indigo-400" />
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                  Audio &amp; AI Listening
+                </h2>
+              </div>
+              <span className={`font-mono text-[10px] ${telemetry.connected ? 'text-emerald-400' : 'text-slate-500'}`}>
+                {telemetry.connected ? 'INPUT LIVE' : 'NO SIGNAL'}
+              </span>
+            </div>
+
+            {/* Start / Pause / Stop */}
+            <div className="grid grid-cols-3 gap-1.5">
+              {!isListening ? (
+                <button
+                  type="button"
+                  onClick={() => handleStartListening()}
+                  className="col-span-3 flex items-center justify-center gap-2 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 py-2.5 text-xs font-semibold text-white hover:brightness-110 transition-all"
+                >
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  Start AI Listening
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={handlePauseToggle}
+                    className={`col-span-2 flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-semibold transition-colors ${
+                      isPaused
+                        ? 'border-emerald-500/40 bg-emerald-500/20 text-emerald-200'
+                        : 'border-amber-500/40 bg-amber-500/15 text-amber-200'
+                    }`}
+                  >
+                    {isPaused ? <Play className="h-3.5 w-3.5 fill-current" /> : <Pause className="h-3.5 w-3.5" />}
+                    {isPaused ? 'Resume' : 'Pause'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleStopListening}
+                    className="flex items-center justify-center gap-1 rounded-lg bg-red-600 py-2 text-xs font-semibold text-white hover:bg-red-500"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                    Stop
+                  </button>
+                </>
+              )}
+            </div>
+
+            {/* Audio Source Mode */}
+            <div className="grid grid-cols-2 gap-1 rounded-lg bg-charcoal-950 p-0.5 border border-charcoal-750 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setAudioSourceMode('device')}
+                className={`rounded-md py-1 font-medium ${audioSourceMode === 'device' ? 'bg-charcoal-800 text-white' : 'text-slate-400'}`}
+              >
+                Mic / USB Mixer
+              </button>
+              <button
+                type="button"
+                disabled={!systemAudioSupported}
+                onClick={() => setAudioSourceMode('system-audio')}
+                className={`rounded-md py-1 font-medium disabled:opacity-40 disabled:cursor-not-allowed ${
+                  audioSourceMode === 'system-audio' ? 'bg-charcoal-800 text-white' : 'text-slate-400'
+                }`}
+                title={
+                  systemAudioSupported
+                    ? 'Capture browser-supported tab/system audio loopback'
+                    : 'System audio capture is not supported in this browser'
+                }
+              >
+                System Audio {!systemAudioSupported ? '(N/A)' : ''}
+              </button>
+            </div>
+
+            {audioSourceMode === 'device' ? (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-[11px] text-slate-400">Input Device</label>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await requestMicrophonePermission();
+                        if (res.ok) {
+                          await refreshDevices();
+                          notify('Audio device names unlocked (USB mics & mixers listed).', 'success');
+                        } else {
+                          notify(res.error || 'Microphone permission denied.', 'error');
+                        }
+                      }}
+                      className="text-[10px] text-emerald-400 hover:text-emerald-200"
+                      title="Grant browser permission to display full USB device names (e.g. Zoom LiveTrak L-20)"
+                    >
+                      Unlock Names
+                    </button>
+                    <button
+                      type="button"
+                      onClick={refreshDevices}
+                      className="inline-flex items-center gap-1 text-[10px] text-indigo-400 hover:text-indigo-200"
+                    >
+                      <RefreshCw className="h-2.5 w-2.5" />
+                      Refresh
+                    </button>
+                  </div>
+                </div>
+                <select
+                  aria-label="Audio Input Device"
+                  value={prefs.selectedDeviceId}
+                  onChange={(e) => updatePrefs({ selectedDeviceId: e.target.value })}
+                  className="w-full rounded-lg border border-charcoal-600 bg-charcoal-900 px-2.5 py-1.5 text-[11px] text-white focus:border-indigo-500 focus:outline-none"
+                >
+                  <option value="default">System Default Microphone / Mixer</option>
+                  {devices.map((d) => (
+                    <option key={d.deviceId} value={d.deviceId}>
+                      {d.label}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[10px] text-slate-500 leading-snug">
+                  Supports built-in mics, USB mics, audio interfaces, USB mixers &amp; <strong>Zoom LiveTrak L-20</strong>. Click <em>Unlock Names</em> if labels look blank.
+                </p>
+              </div>
+            ) : (
+              <p className="rounded-lg border border-charcoal-700 bg-charcoal-900 p-2 text-[10.5px] leading-relaxed text-slate-400">
+                {systemAudioSupported
+                  ? 'Browser supports display media audio capture (Chromium desktop). When prompted, choose the tab/screen and check "Share system audio". For dedicated mixers, use Mic / USB Mixer.'
+                  : 'System audio capture is not supported in this browser. Connect your audio via USB interface or virtual loopback device.'}
+              </p>
+            )}
+
+            {/* Speech Provider */}
+            <div className="space-y-1">
+              <label className="text-[11px] text-slate-400">Speech Recognition Provider</label>
+              <select
+                value={prefs.speechProvider}
+                onChange={(e) => updatePrefs({ speechProvider: e.target.value as SpeechProviderId })}
+                className="w-full rounded-lg border border-charcoal-600 bg-charcoal-900 px-2.5 py-1.5 text-[11px] text-white"
+              >
+                <option value="web-speech">
+                  Browser Web Speech {isWebSpeechSupported() ? '(Ready)' : '(Unsupported here)'}
+                </option>
+                <option value="deepgram-ws">
+                  Deepgram Live WS {aiStatus?.hasDeepgramKey ? '(Key Ready)' : '(Needs API Key)'}
+                </option>
+                <option value="manual">Manual Test Input (No Mic)</option>
+              </select>
+            </div>
+
+            {/* Live Audio Level Meter */}
+            <div className="space-y-1.5 pt-1">
+              <div className="flex items-center justify-between text-[10px] font-mono">
+                <span className="text-slate-400">LEVEL</span>
+                <span className={telemetry.clipping ? 'text-red-400 font-semibold' : 'text-slate-300'}>
+                  {telemetry.db <= -59 ? '-∞ dB' : `${telemetry.db.toFixed(1)} dB`}
+                  {telemetry.clipping ? ' CLIP' : ''}
+                </span>
+              </div>
+              <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-charcoal-950 border border-charcoal-700">
+                <div
+                  className="h-full transition-[width] duration-75"
+                  style={{
+                    width: `${meterPct}%`,
+                    background:
+                      meterPct > 86
+                        ? 'linear-gradient(90deg, #10b981, #f59e0b 70%, #ef4444)'
+                        : meterPct > 60
+                          ? 'linear-gradient(90deg, #10b981, #f59e0b)'
+                          : 'linear-gradient(90deg, #10b981, #34d399)',
+                  }}
+                />
+              </div>
+              <div className="flex items-center gap-1.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !prefs.monitorEnabled;
+                    updatePrefs({ monitorEnabled: next });
+                    audioEngineRef.current?.setMonitorEnabled(next);
+                  }}
+                  className={`flex-1 inline-flex items-center justify-center gap-1 rounded-md border py-1 text-[10.5px] font-medium ${
+                    prefs.monitorEnabled
+                      ? 'border-indigo-400/50 bg-indigo-500/20 text-indigo-200'
+                      : 'border-charcoal-600 bg-charcoal-900 text-slate-400 hover:text-white'
+                  }`}
+                  title="Monitor input audio through headphones (muted by default)"
+                >
+                  {prefs.monitorEnabled ? <Volume2 className="h-3 w-3" /> : <VolumeX className="h-3 w-3" />}
+                  Monitor
+                </button>
+                <button
+                  type="button"
+                  disabled={audioTesting}
+                  onClick={handleAudioTest}
+                  className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border border-charcoal-600 bg-charcoal-900 py-1 text-[10.5px] font-medium text-slate-300 hover:text-white disabled:opacity-50"
+                >
+                  <Activity className="h-3 w-3 text-emerald-400" />
+                  {audioTesting ? 'Testing…' : 'Audio Test'}
+                </button>
+              </div>
+            </div>
+
+            {engineNotice && (
+              <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 p-2 text-[10.5px] leading-snug text-amber-200 flex items-start gap-1.5">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-amber-400" />
+                <div className="space-y-1">
+                  <span>{engineNotice}</span>
+                  {status === 'interrupted' && (
+                    <button
+                      type="button"
+                      onClick={() => audioEngineRef.current?.tryReconnect().then((ok) => ok && setStatus('listening'))}
+                      className="block underline font-medium text-amber-100"
+                    >
+                      Try Reconnect
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* Fast Manual Bible Search (always usable while AI is listening!) */}
+          <section className="flex flex-1 flex-col rounded-xl border border-charcoal-750 bg-charcoal-850 overflow-hidden min-h-[300px]">
+            <div className="border-b border-charcoal-750 p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-200">
+                  <Search className="h-3.5 w-3.5 text-indigo-400" />
+                  Manual Bible Search
+                </span>
+                <span className="font-mono text-[10px] text-indigo-300">{prefs.defaultTranslation}</span>
+              </div>
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="John 3:16, shepherd, storm, grace…"
+                className="w-full rounded-lg border border-charcoal-600 bg-charcoal-900 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+              />
+              <select
+                value={searchBook}
+                onChange={(e) => setSearchBook(e.target.value)}
+                className="w-full rounded-lg border border-charcoal-600 bg-charcoal-900 px-2 py-1 text-[11px] text-slate-300"
+              >
+                <option value="">All Books in {prefs.defaultTranslation}</option>
+                {BIBLE_BOOKS.map((b) => (
+                  <option key={b.name} value={b.name}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-charcoal-750/70 max-h-[360px]">
+              {searchResults.length === 0 ? (
+                <p className="p-4 text-center text-xs text-slate-500">No matching verses in {prefs.defaultTranslation}.</p>
+              ) : (
+                searchResults.map((v) => (
+                  <div key={v.id} className="p-2.5 hover:bg-charcoal-800/70 transition-colors space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-indigo-300">
+                        {v.book} {v.chapter}:{v.verse}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => handleAddVerseToQueue(v, false)}
+                          className="rounded border border-charcoal-600 bg-charcoal-900 px-1.5 py-0.5 text-[10px] text-slate-300 hover:text-white"
+                          title="Add to queue"
+                        >
+                          + Queue
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleAddVerseToQueue(v, true)}
+                          className="rounded bg-indigo-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-indigo-500"
+                          title="Display on projector"
+                        >
+                          Show
+                        </button>
+                      </div>
+                    </div>
+                    <p className="line-clamp-2 font-serif text-[11.5px] leading-snug text-slate-300">{v.text}</p>
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+        </aside>
+
+        {/* ==================== CENTRE PANEL: LIVE TRANSCRIPT & AI SCRIPTURE QUEUE ==================== */}
+        <main className="flex flex-col gap-4 bg-obsidian p-4 lg:col-span-5 lg:max-h-[calc(100vh-3.35rem)] lg:overflow-y-auto">
+          {/* Live Transcript Panel */}
+          <section className="rounded-xl border border-charcoal-750 bg-charcoal-900 overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-charcoal-750 px-4 py-2.5">
+              <div className="flex items-center gap-2">
+                <Radio className={`h-3.5 w-3.5 ${isListening && !isPaused ? 'text-emerald-400 animate-pulse' : 'text-slate-500'}`} />
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                  Live Transcript &amp; Reference Detection
+                </h2>
+              </div>
+              {segments.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSegments([]);
+                    contextRef.current = [];
+                    processedSentencesRef.clear();
+                  }}
+                  className="text-[11px] text-slate-500 hover:text-slate-200"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+
+            <div className="max-h-44 min-h-[112px] overflow-y-auto p-3.5 space-y-2 text-[13px] leading-relaxed">
+              {segments.length === 0 && !partialText ? (
+                <p className="text-xs text-slate-500 italic">
+                  Start AI Listening to stream real-time preaching audio, or enter a spoken line below to test reference &amp; semantic detection against the local Bible database.
+                </p>
+              ) : (
+                segments.map((seg) => (
+                  <div key={seg.id} className="flex gap-2.5">
+                    <span className="shrink-0 pt-0.5 font-mono text-[10px] text-slate-500 tabular-nums">
+                      {seg.timestamp}
+                    </span>
+                    <p className="text-slate-200">{renderHighlightedTranscript(seg)}</p>
+                  </div>
+                ))
+              )}
+              {partialText && (
+                <div className="flex gap-2.5 text-indigo-300/90 italic">
+                  <span className="shrink-0 pt-0.5 font-mono text-[10px]">LIVE</span>
+                  <p>{partialText}…</p>
+                </div>
+              )}
+            </div>
+
+            {/* Honest Manual Utterance Test Bar (runs real detection engine — NOT fake transcription) */}
+            <div className="border-t border-charcoal-750 bg-charcoal-950/80 p-3 space-y-2">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!manualUtterance.trim()) return;
+                  processUtterance(manualUtterance);
+                  setManualUtterance('');
+                }}
+                className="flex gap-2"
+              >
+                <input
+                  value={manualUtterance}
+                  onChange={(e) => setManualUtterance(e.target.value)}
+                  placeholder="Type or paste a preached sentence to detect scriptures…"
+                  className="flex-1 rounded-lg border border-charcoal-600 bg-charcoal-900 px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+                >
+                  <Send className="h-3 w-3" />
+                  Analyze
+                </button>
+              </form>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[10px] font-mono text-slate-500">Try:</span>
+                {TEST_PROMPTS.map((tp) => (
+                  <button
+                    key={tp.label}
+                    type="button"
+                    onClick={() => processUtterance(tp.line)}
+                    className="rounded-md border border-charcoal-700 bg-charcoal-850 px-2 py-0.5 text-[10px] text-slate-300 hover:border-indigo-400/50 hover:text-white transition-colors"
+                  >
+                    {tp.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </section>
+
+          {/* Dedicated Scripture Detection Queue */}
+          <section className="flex flex-1 flex-col rounded-xl border border-charcoal-750 bg-charcoal-900 overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-charcoal-750 px-4 py-2.5">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-3.5 w-3.5 text-purple-400" />
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                  Scripture Detection Queue ({queue.length})
+                </h2>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="hidden sm:inline font-mono text-[10px] text-slate-500">
+                  {prefs.operatorMode === 'assisted' ? 'MANUAL APPROVAL' : `AUTO >= ${prefs.autoDisplayThreshold}%`}
+                </span>
+                {queue.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setQueue((prev) => prev.filter((q) => q.locked))}
+                    className="text-[11px] text-slate-400 hover:text-red-300"
+                  >
+                    Clear Unlocked
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+              {queue.length === 0 ? (
+                <div className="flex h-48 flex-col items-center justify-center rounded-xl border border-dashed border-charcoal-700 text-center px-6">
+                  <Sparkles className="mb-2 h-6 w-6 text-indigo-400/60" />
+                  <p className="text-xs font-medium text-slate-300">Detection Queue is Ready</p>
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Exact spoken references, quotations, Bible stories, and semantic matches appear here with confidence scores and reasoning.
+                  </p>
+                </div>
+              ) : (
+                queue.map((item, idx) => {
+                  const badge = DETECTION_BADGE[item.detectionType];
+                  const isOnAir =
+                    liveState.isLive &&
+                    liveState.scripture?.reference === item.reference &&
+                    liveState.scripture?.translation === item.translation;
+
+                  return (
+                    <article
+                      key={item.id}
+                      className={`rounded-xl border p-3.5 transition-all ${
+                        isOnAir
+                          ? 'border-red-500/70 bg-red-500/[0.06]'
+                          : item.locked
+                            ? 'border-amber-400/50 bg-amber-500/[0.04]'
+                            : 'border-charcoal-700 bg-charcoal-850 hover:border-charcoal-500'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <h3 className="text-sm font-semibold text-white">{item.reference}</h3>
+                          <span className="rounded bg-charcoal-750 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
+                            {item.translation}
+                          </span>
+                          <span className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${badge.cls}`}>
+                            {badge.label}
+                          </span>
+                          <span className="font-mono text-[10px] font-semibold text-emerald-400">
+                            {item.confidence}%
+                          </span>
+                          {isOnAir && (
+                            <span className="rounded bg-red-600 px-1.5 py-0.5 font-mono text-[9px] font-bold text-white">
+                              ON AIR
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setQueue((prev) =>
+                                prev.map((q) => (q.id === item.id ? { ...q, locked: !q.locked } : q))
+                              )
+                            }
+                            className={`rounded p-1 ${item.locked ? 'text-amber-400' : 'text-slate-500 hover:text-amber-300'}`}
+                            title={item.locked ? 'Unlock item' : 'Lock verse (blocks auto-replace)'}
+                          >
+                            {item.locked ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() =>
+                              setQueue((prev) => {
+                                const copy = [...prev];
+                                [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
+                                return copy;
+                              })
+                            }
+                            className="rounded p-1 text-slate-500 hover:text-white disabled:opacity-30"
+                            title="Move up"
+                          >
+                            <ChevronUp className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === queue.length - 1}
+                            onClick={() =>
+                              setQueue((prev) => {
+                                const copy = [...prev];
+                                [copy[idx + 1], copy[idx]] = [copy[idx], copy[idx + 1]];
+                                return copy;
+                              })
+                            }
+                            className="rounded p-1 text-slate-500 hover:text-white disabled:opacity-30"
+                            title="Move down"
+                          >
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setQueue((prev) => prev.filter((q) => q.id !== item.id))}
+                            className="rounded p-1 text-slate-500 hover:text-red-300"
+                            title="Remove from queue"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      <p className="mt-2 font-serif text-[13.5px] leading-relaxed text-slate-200">
+                        {item.text}
+                      </p>
+
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-charcoal-750/70 pt-2">
+                        <span className="text-[10.5px] text-slate-400 line-clamp-1 flex-1" title={item.reason}>
+                          <span className="font-mono text-slate-500">WHY:</span> {item.reason}
+                        </span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setStaged({
+                                reference: item.reference,
+                                translation: item.translation,
+                                text: item.text,
+                                book: item.book,
+                                chapter: item.chapter,
+                                verseStart: item.verseStart,
+                                verseEnd: item.verseEnd,
+                              })
+                            }
+                            className="rounded-md border border-charcoal-600 bg-charcoal-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-charcoal-750"
+                          >
+                            Preview
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              pushLiveScripture({
+                                reference: item.reference,
+                                translation: item.translation,
+                                text: item.text,
+                                book: item.book,
+                                chapter: item.chapter,
+                                verseStart: item.verseStart,
+                                verseEnd: item.verseEnd,
+                              })
+                            }
+                            className="rounded-md bg-gradient-to-r from-accent-blue to-indigo-600 px-3 py-1 text-[11px] font-semibold text-white hover:brightness-110"
+                          >
+                            Display
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })
+              )}
+            </div>
+          </section>
+
+          {/* Dedicated Manual Bible Navigation (100% independent of AI detection) */}
+          <ManualBibleNav
+            translations={translations}
+            selectedTranslation={prefs.defaultTranslation}
+            selectedBook={prefs.navBook || 'Genesis'}
+            selectedChapter={prefs.navChapter || 13}
+            selectedVerse={prefs.navVerse || 1}
+            dbStatus={dbStatus}
+            onRetryDb={async () => {
+              const st = await loadFullKjvBible(true);
+              await reloadDbMeta();
+              notify(
+                st.readiness === 'ready'
+                  ? `Full KJV database ready (${st.verseCount.toLocaleString()} verses).`
+                  : st.error || 'Could not load full KJV database.',
+                st.readiness === 'ready' ? 'success' : 'error'
+              );
+            }}
+            onChangePosition={(pos) => {
+              updatePrefs({
+                defaultTranslation: pos.translation,
+                navBook: pos.book,
+                navChapter: pos.chapter,
+                navVerse: pos.verse,
+              });
+            }}
+            onSelectVersePreview={(grp) => {
+              setStaged({
+                reference: grp.reference,
+                translation: grp.translation,
+                text: grp.text,
+                book: grp.book,
+                chapter: grp.chapter,
+                verseStart: grp.verseStart,
+                verseEnd: grp.verseEnd,
+              });
+              // Keep Live Projector in sync when operator steps verses while live
+              if (liveState.isLive && grp.book === liveState.scripture?.book) {
+                pushLiveScripture({
+                  reference: grp.reference,
+                  translation: grp.translation,
+                  text: grp.text,
+                  book: grp.book,
+                  chapter: grp.chapter,
+                  verseStart: grp.verseStart,
+                  verseEnd: grp.verseEnd,
+                });
+              }
+            }}
+            onAddToQueue={(grp) => handleQueueScriptureGroup(grp, false)}
+            onDisplayOnProjector={(grp) => handleQueueScriptureGroup(grp, true)}
+            onNotify={notify}
+          />
+        </main>
+
+        {/* ==================== RIGHT PANEL: PREVIEW & PRESENTATION CONTROLS ==================== */}
+        <aside className="flex flex-col gap-4 border-t border-charcoal-750 bg-charcoal-900/80 p-4 lg:col-span-4 lg:border-l lg:border-t-0 lg:max-h-[calc(100vh-3.35rem)] lg:overflow-y-auto">
+          {/* LIVE PROGRAM OUTPUT MONITOR */}
+          <section className="space-y-2">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    liveState.isLive
+                      ? liveState.isBlanked
+                        ? 'bg-amber-400'
+                        : 'bg-red-500 animate-tally'
+                      : 'bg-slate-500'
+                  }`}
+                />
+                <span className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.14em] text-slate-200">
+                  {liveState.isLive
+                    ? liveState.isBlanked
+                      ? 'Projector · Blanked'
+                      : 'Projector · On Air'
+                    : 'Projector · Standby'}
+                </span>
+              </div>
+              <span className="font-mono text-[10px] text-slate-500">16:9</span>
+            </div>
+
+            <div
+              className={`overflow-hidden rounded-xl bg-black ${
+                liveState.isLive
+                  ? liveState.isBlanked
+                    ? 'shadow-tally-blank'
+                    : 'shadow-tally-live'
+                  : 'shadow-tally-idle'
+              }`}
+            >
+              <SlideCanvas
+                scripture={liveState.scripture}
+                theme={liveState.theme}
+                isLive={liveState.isLive}
+                isBlanked={liveState.isBlanked}
+                blankMode={liveState.blankMode}
+                isStandby={!liveState.isLive || !liveState.scripture}
+                churchLabel={prefs.churchLabel}
+              />
+            </div>
+
+            {/* Live Transport Buttons */}
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => handleStepVerse(-1)}
+                className="rounded-lg border border-charcoal-600 bg-charcoal-800 py-1.5 text-xs font-medium text-slate-200 hover:bg-charcoal-750"
+              >
+                ← Prev Verse
+              </button>
+              <button
+                type="button"
+                onClick={() => handleStepVerse(1)}
+                className="rounded-lg border border-charcoal-600 bg-charcoal-800 py-1.5 text-xs font-medium text-slate-200 hover:bg-charcoal-750"
+              >
+                Next Verse →
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  pushLiveScripture(liveState.scripture, {
+                    live: liveState.isLive,
+                    blanked: !liveState.isBlanked,
+                  })
+                }
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg border py-1.5 text-xs font-semibold ${
+                  liveState.isBlanked
+                    ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+                    : 'border-charcoal-600 bg-charcoal-800 text-slate-200 hover:border-amber-400/40'
+                }`}
+              >
+                {liveState.isBlanked ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                {liveState.isBlanked ? 'Restore Screen' : 'Blank Screen'}
+              </button>
+              <button
+                type="button"
+                onClick={() => pushLiveScripture(null, { live: false, blanked: false })}
+                className="rounded-lg border border-charcoal-600 bg-charcoal-800 py-1.5 text-xs font-medium text-slate-300 hover:border-red-500/40 hover:text-red-200"
+              >
+                Clear / Standby
+              </button>
+            </div>
+          </section>
+
+          {/* STAGED PREVIEW */}
+          <section className="rounded-xl border border-charcoal-750 bg-charcoal-850 p-3 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-indigo-300">
+                Staged Preview
+              </span>
+              {staged && (
+                <button
+                  type="button"
+                  onClick={() => pushLiveScripture(staged)}
+                  className="rounded-md bg-gradient-to-r from-accent-blue to-purple-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:brightness-110"
+                >
+                  Display on Projector
+                </button>
+              )}
+            </div>
+            <div className="overflow-hidden rounded-lg border border-charcoal-700 bg-black">
+              <SlideCanvas
+                scripture={staged}
+                theme={activeTheme}
+                emptyLabel="Click Preview on any queued verse"
+              />
+            </div>
+          </section>
+
+          {/* QUICK THEME & TRANSLATION CONTROLS */}
+          <section className="rounded-xl border border-charcoal-750 bg-charcoal-850 p-3 space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-white">Active Translation &amp; Theme</span>
+              <button
+                type="button"
+                onClick={() => setShowThemes(true)}
+                className="text-[11px] font-medium text-indigo-400 hover:text-indigo-200"
+              >
+                Customize →
+              </button>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {translations.map((tr) => (
+                <button
+                  key={tr.code}
+                  type="button"
+                  onClick={() => handleSwitchLiveTranslation(tr.code)}
+                  className={`rounded-md border px-2.5 py-1 font-mono text-[11px] font-medium ${
+                    prefs.defaultTranslation === tr.code
+                      ? 'border-indigo-400 bg-indigo-500/20 text-white'
+                      : 'border-charcoal-600 bg-charcoal-900 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {tr.code}
+                </button>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              {themes.slice(0, 6).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={async () => {
+                    await updatePrefs({ activeThemeId: t.id });
+                    await pushLiveScripture(liveState.scripture, {
+                      live: liveState.isLive,
+                      blanked: liveState.isBlanked,
+                      themeOverride: t,
+                    });
+                    notify(`Theme: ${t.name}`, 'info');
+                  }}
+                  className={`flex items-center justify-between rounded-lg border px-2.5 py-1.5 text-left text-[11px] font-medium transition-colors ${
+                    prefs.activeThemeId === t.id
+                      ? 'border-indigo-400 bg-indigo-500/15 text-white'
+                      : 'border-charcoal-700 bg-charcoal-900 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <span className="truncate">{t.name}</span>
+                  {prefs.activeThemeId === t.id && <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400" />}
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {/* RECENT HISTORY */}
+          <section className="rounded-xl border border-charcoal-750 bg-charcoal-850 p-3 space-y-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+              <History className="h-3.5 w-3.5 text-slate-400" />
+              Recent Scripture History
+            </div>
+            {history.length === 0 ? (
+              <p className="text-[11px] text-slate-500">Displayed scriptures appear here for instant recall.</p>
+            ) : (
+              <div className="max-h-36 space-y-1 overflow-y-auto">
+                {history.slice(0, 8).map((h) => (
+                  <button
+                    key={h.id}
+                    type="button"
+                    onClick={async () => {
+                      const grp = await searchBibleVerses(h.translation, h.reference, undefined, 1);
+                      const v = grp[0];
+                      if (v) {
+                        await handleAddVerseToQueue(v, true);
+                      }
+                    }}
+                    className="flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[11px] hover:bg-charcoal-800"
+                  >
+                    <span className="truncate font-medium text-slate-200">{h.reference}</span>
+                    <span className="font-mono text-[10px] text-slate-500">{h.translation}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {/* Electron Multi-Monitor Quick Launch */}
+          {isDesktop && displays.length > 1 && (
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/[0.06] p-3 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs text-emerald-200">
+                <Monitor className="h-4 w-4 text-emerald-400" />
+                <span>External Display Ready</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleOpenProjector(displays.find((d) => !d.isPrimary)?.id)}
+                className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+              >
+                Send to Screen 2
+              </button>
+            </div>
+          )}
+
+          {!isDesktop && desktopZipAvailable && (
+            <div className="rounded-xl border border-charcoal-700 bg-charcoal-850/70 p-3 flex items-center justify-between gap-2 text-[11px] text-slate-400">
+              <span className="flex items-center gap-1.5">
+                <Laptop className="h-3.5 w-3.5 text-purple-400" />
+                Electron desktop build kit available
+              </span>
+              <a
+                href="/api/download/desktop"
+                download="ChurchFlow-AI-Desktop-v2.0.0.zip"
+                className="font-semibold text-indigo-300 hover:text-indigo-200 underline"
+              >
+                Download Kit
+              </a>
+            </div>
+          )}
+        </aside>
+      </div>
+
+      {/* Modals */}
+      <ThemeEditorModal
+        open={showThemes}
+        onClose={() => setShowThemes(false)}
+        themes={themes}
+        activeThemeId={prefs.activeThemeId}
+        previewScripture={staged || liveState.scripture}
+        onApplyTheme={async (theme) => {
+          await updatePrefs({ activeThemeId: theme.id });
+          if (!theme.isBuiltin) await saveTheme(theme);
+          await reloadDbMeta();
+          await pushLiveScripture(liveState.scripture, {
+            live: liveState.isLive,
+            blanked: liveState.isBlanked,
+            themeOverride: theme,
+          });
+          notify(`Applied "${theme.name}" theme`, 'success');
+        }}
+        onSaveCustomTheme={async (theme) => {
+          await saveTheme(theme);
+          await reloadDbMeta();
+          await updatePrefs({ activeThemeId: theme.id });
+          notify(`Saved custom theme "${theme.name}"`, 'success');
+        }}
+        onDeleteCustomTheme={async (id) => {
+          await deleteCustomTheme(id);
+          await reloadDbMeta();
+          await updatePrefs({ activeThemeId: 'theme-dark-worship' });
+          notify('Custom theme deleted', 'info');
+        }}
+      />
+
+      <TranslationsModal
+        open={showTranslations}
+        onClose={() => setShowTranslations(false)}
+        translations={translations}
+        defaultTranslation={prefs.defaultTranslation}
+        onSetDefault={(code) => handleSwitchLiveTranslation(code)}
+        onChanged={reloadDbMeta}
+        onSendToProjector={(grp) =>
+          pushLiveScripture({
+            reference: grp.reference,
+            translation: grp.translation,
+            text: grp.text,
+            book: grp.book,
+            chapter: grp.chapter,
+            verseStart: grp.verseStart,
+            verseEnd: grp.verseEnd,
+          })
+        }
+        notify={notify}
+      />
+
+      <SettingsModal
+        open={showSettings}
+        onClose={() => setShowSettings(false)}
+        prefs={prefs}
+        onUpdatePrefs={updatePrefs}
+        aiStatus={aiStatus}
+        onRefreshAiStatus={refreshAiStatus}
+        displays={displays}
+        onOpenProjectorOnDisplay={handleOpenProjector}
+        installPrompt={installPrompt}
+        onTriggerPwaInstall={async () => {
+          if (!installPrompt) return;
+          await installPrompt.prompt();
+          setInstallPrompt(null);
+        }}
+        desktopZipAvailable={desktopZipAvailable}
+        notify={notify}
+      />
+    </div>
+  );
+};

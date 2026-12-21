@@ -1,0 +1,50 @@
+appId: ai.churchflow.desktop
+productName: ChurchFlow AI
+copyright: Copyright © 2026 ChurchFlow AI
+directories:
+  output: release-installers
+  buildResources: electron/assets
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+  - "!electron/assets/*.icns"
+win:
+  icon: electron/assets/icon.ico
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: portable
+      arch: [x64]
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: ChurchFlow AI
+  artifactName: ChurchFlow-AI-Setup-${version}.${ext}
+portable:
+  artifactName: ChurchFlow-AI-Portable-${version}.${ext}
+mac:
+  icon: electron/assets/icon.png
+  category: public.app-category.utilities
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: electron/entitlements.mac.plist
+  entitlementsInherit: electron/entitlements.mac.plist
+  extendInfo:
+    NSMicrophoneUsageDescription: ChurchFlow AI uses your microphone, USB audio interface, or digital mixer to detect spoken Bible passages in real time. Audio is never recorded or stored.
+    NSScreenCaptureUsageDescription: ChurchFlow AI supports optional system audio loopback capture from live worship audio outputs.
+  target:
+    - target: dmg
+      arch: [arm64, x64]
+  artifactName: ChurchFlow-AI-${version}-${arch}.${ext}
+linux:
+  icon: electron/assets/icon.png
+  category: AudioVideo
+  maintainer: ChurchFlow AI <support@churchflow.ai>
+  target:
+    - AppImage
+    - deb
+  artifactName: ChurchFlow-AI-${version}-${arch}.${ext}

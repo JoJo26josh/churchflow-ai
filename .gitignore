@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+
+# Build outputs & desktop installers
+dist/
+release/
+release-installers/
+build/
+out/
+
+# Environment variables & private credentials (NEVER commit!)
+.env
+.env.*
+!.env.example
+.churchflow-ai-config.json
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Deployment & caches
+.vercel/
+.cache/
+.arena/
+.local/
+.npm/
+.vite/
+.config/
+.ssh/
+
+# Logs & OS files
+*.log
+npm-debug.log*
+yarn-error.log*
+.DS_Store
+Thumbs.db
