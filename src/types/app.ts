@@ -120,6 +120,8 @@ export interface LiveOutputState {
   theme: ScriptureTheme;
   isLive: boolean;
   isBlanked: boolean;
+  projectionOn?: boolean;
+  screenOn?: boolean;
   blankMode: 'black' | 'background';
   updatedAt: number;
 }
@@ -150,6 +152,7 @@ export interface VoiceNavCommand {
   confidence: number;
   spokenText: string;
   reason: string;
+  ambiguous?: boolean;
   reference?: {
     book: string;
     chapter: number;
@@ -158,6 +161,55 @@ export interface VoiceNavCommand {
     label: string;
   };
   detectedAt: string;
+}
+
+export interface RemoteHostInfo {
+  hostSupported: boolean;
+  enabled: boolean;
+  port: number;
+  lanUrls: string[];
+  primaryUrl: string;
+  qrDataUrl: string;
+  pairingCode: string;
+  connectedClients: number;
+}
+
+export interface RemoteSyncSnapshot {
+  translation: string;
+  selected: LiveOutputState['scripture'];
+  displayed: LiveOutputState['scripture'];
+  projectionOn: boolean;
+  screenOn: boolean;
+  books: string[];
+  searchResults?: BibleVerse[];
+  searchQuery?: string;
+  updatedAt: number;
+}
+
+export type RemoteCommandType =
+  | 'search'
+  | 'select-verse'
+  | 'display-scripture'
+  | 'next-verse'
+  | 'prev-verse'
+  | 'next-chapter'
+  | 'prev-chapter'
+  | 'projection-on'
+  | 'projection-off'
+  | 'screen-on'
+  | 'screen-off'
+  | 'switch-translation'
+  | 'request-state';
+
+export interface RemoteCommand {
+  cmdId: string;
+  type: RemoteCommandType;
+  query?: string;
+  translation?: string;
+  book?: string;
+  chapter?: number;
+  verseStart?: number;
+  verseEnd?: number;
 }
 
 export interface AppPreferences {

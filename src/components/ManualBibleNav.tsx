@@ -21,7 +21,7 @@ import {
   searchBibleVerses,
   stepScripturePosition,
 } from '../services/bibleDb';
-import { parseBibleReference } from '../lib/bibleData';
+import { getReferenceSuggestions, parseBibleReference, tryExpandBookPrefix } from '../lib/bibleData';
 import type {
   BibleDbStatus,
   BibleTranslation,
@@ -70,12 +70,15 @@ export const ManualBibleNav: React.FC<ManualBibleNavProps> = ({
   const [navError, setNavError] = useState<string | null>(null);
 
   const [refInput, setRefInput] = useState('');
-  const [kwInput, setKwInput] = useState('');
   const [kwResults, setKwResults] = useState<BibleVerse[]>([]);
   const [searchingKw, setSearchingKw] = useState(false);
+  const [showRefSugs, setShowRefSugs] = useState(false);
+  const [refSugIdx, setRefSugIdx] = useState(0);
+  const [enterArmedKey, setEnterArmedKey] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
 
   const activeVerseRef = useRef<HTMLButtonElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Load book list whenever translation or DB readiness updates
   useEffect(() => {
@@ -217,60 +220,131 @@ export const ManualBibleNav: React.FC<ManualBibleNavProps> = ({
     onSelectVersePreview(grp);
   };
 
-  const handleJumpReference = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const raw = refInput.trim();
-    if (!raw) return;
-    const parsed = parseBibleReference(raw);
-    if (!parsed) {
-      onNotify(`Could not parse "${raw}". Try e.g. "Genesis 13:1" or "John 3:16".`, 'error');
-      return;
-    }
-    const startVerse = Number(parsed.verseSpec.split('-')[0]) || 1;
-    const grp = await lookupScriptureGroup(selectedTranslation, parsed.book, parsed.chapter, startVerse);
-    if (!grp) {
-      // Fallback: try first verse of that chapter
-      const chVs = await getChapterVerses(selectedTranslation, parsed.book, parsed.chapter);
-      if (chVs.length === 0) {
-        onNotify(`${parsed.book} ${parsed.chapter} is not available in ${selectedTranslation}.`, 'error');
-        return;
-      }
-      const firstGrp = await lookupScriptureGroup(selectedTranslation, parsed.book, parsed.chapter, chVs[0].verse);
-      if (firstGrp) {
-        onChangePosition({
-          translation: selectedTranslation,
-          book: firstGrp.book,
-          chapter: firstGrp.chapter,
-          verse: firstGrp.verseStart,
-        });
-        onSelectVersePreview(firstGrp);
-        onNotify(`Verse ${startVerse} not found; loaded ${firstGrp.reference}.`, 'info');
-      }
-      return;
-    }
+  const resolveAndApplyGroup = async (
+    grp: ScriptureGroup,
+    displayNow: boolean,
+    keepFocus = true
+  ) => {
+    const key = `${grp.translation}|${grp.book}|${grp.chapter}|${grp.verseStart}|${grp.verseEnd}`;
     onChangePosition({
-      translation: selectedTranslation,
+      translation: grp.translation,
       book: grp.book,
       chapter: grp.chapter,
       verse: grp.verseStart,
     });
     onSelectVersePreview(grp);
-    setRefInput('');
+    if (displayNow) {
+      onDisplayOnProjector(grp);
+      setEnterArmedKey(null);
+      setShowRefSugs(false);
+    } else {
+      setEnterArmedKey(key);
+      setShowRefSugs(false);
+      onNotify(`Selected ${grp.reference} — press Enter again to display on projector.`, 'info');
+    }
+    if (keepFocus) searchInputRef.current?.focus();
   };
 
-  const handleKeywordSearch = async (e: React.FormEvent) => {
+  const handleSpeedInputChange = (val: string) => {
+    // Disarm pending double-Enter immediately when query changes so old verses can NEVER display!
+    setEnterArmedKey(null);
+    setRefSugIdx(0);
+    setShowRefSugs(true);
+
+    // Instant ambiguity-safe abbreviation expansion on Space: "GEN " -> "Genesis ", "JOS " -> "Joshua ", "PHIL " -> "Philippians "
+    if (val.endsWith(' ')) {
+      const candidate = val.trim();
+      if (/^(?:[1-3]\s*)?[A-Za-z.]+$/.test(candidate)) {
+        const expanded = tryExpandBookPrefix(candidate);
+        if (expanded) {
+          setRefInput(`${expanded.name} `);
+          return;
+        }
+      }
+    }
+    setRefInput(val);
+    if (!val.trim()) setKwResults([]);
+  };
+
+  const handleUnifiedSearchSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const q = kwInput.trim();
-    if (!q) {
-      setKwResults([]);
+    const raw = refInput.trim();
+    if (!raw) return;
+
+    const sugs = getReferenceSuggestions(raw, 6);
+    const activeSug = showRefSugs && sugs[refSugIdx] ? sugs[refSugIdx] : null;
+    const parsed = parseBibleReference(raw);
+
+    // 1) Try exact reference first (or active dropdown suggestion)
+    if (parsed || (activeSug && activeSug.kind !== 'book')) {
+      const targetBook = activeSug ? activeSug.book : parsed!.book;
+      const targetCh = activeSug ? activeSug.chapter : parsed!.chapter;
+      const range = parsed ? parsed.verseSpec.split('-').map((n) => parseInt(n.trim(), 10)) : [1, 1];
+      const vStart = activeSug ? activeSug.verseStart : range[0] || 1;
+      const vEnd = activeSug ? activeSug.verseEnd : range[1] || vStart;
+
+      const grp = await lookupScriptureGroup(selectedTranslation, targetBook, targetCh, vStart, vEnd);
+      if (grp) {
+        const key = `${grp.translation}|${grp.book}|${grp.chapter}|${grp.verseStart}|${grp.verseEnd}`;
+        if (enterArmedKey === key) {
+          await resolveAndApplyGroup(grp, true, true);
+        } else {
+          await resolveAndApplyGroup(grp, false, true);
+        }
+        return;
+      }
+      // Fallback: first valid verse of chapter
+      const chVs = await getChapterVerses(selectedTranslation, targetBook, targetCh);
+      if (chVs.length > 0) {
+        const firstGrp = await lookupScriptureGroup(selectedTranslation, targetBook, targetCh, chVs[0].verse);
+        if (firstGrp) {
+          const key = `${firstGrp.translation}|${firstGrp.book}|${firstGrp.chapter}|${firstGrp.verseStart}|${firstGrp.verseEnd}`;
+          await resolveAndApplyGroup(firstGrp, enterArmedKey === key, true);
+          return;
+        }
+      }
+      onNotify(`${targetBook} ${targetCh} is not available in ${selectedTranslation}.`, 'error');
       return;
     }
+
+    // 2) If query expands uniquely to a book (e.g., "GEN" or "JOS"), open its chapter 1 verse 1 / fill name
+    const uniqueBook = activeSug?.kind === 'book' ? activeSug.book : tryExpandBookPrefix(raw)?.name;
+    if (uniqueBook && !raw.includes(' ') && raw.toLowerCase() !== uniqueBook.toLowerCase()) {
+      setRefInput(`${uniqueBook} `);
+      const grp = await lookupScriptureGroup(selectedTranslation, uniqueBook, 1, 1);
+      if (grp) {
+        onChangePosition({ translation: selectedTranslation, book: uniqueBook, chapter: 1, verse: 1 });
+        onSelectVersePreview(grp);
+      }
+      setShowRefSugs(true);
+      searchInputRef.current?.focus();
+      return;
+    }
+
+    // 3) Otherwise search words, phrases, people & stories across active Bible DB
+    if (kwResults.length > 0 && enterArmedKey) {
+      const top = kwResults[0];
+      const topKey = `${top.translation}|${top.book}|${top.chapter}|${top.verse}|${top.verse}`;
+      if (enterArmedKey === topKey) {
+        const grp = await lookupScriptureGroup(top.translation, top.book, top.chapter, top.verse);
+        if (grp) {
+          await resolveAndApplyGroup(grp, true, true);
+          return;
+        }
+      }
+    }
+
     setSearchingKw(true);
     try {
-      const res = await searchBibleVerses(selectedTranslation, q, undefined, 16);
+      const res = await searchBibleVerses(selectedTranslation, raw, undefined, 16);
       setKwResults(res);
-      if (res.length === 0) {
-        onNotify(`No verses in ${selectedTranslation} matched "${q}".`, 'info');
+      setShowRefSugs(false);
+      if (res.length > 0) {
+        const first = res[0];
+        const grp = await lookupScriptureGroup(first.translation, first.book, first.chapter, first.verse);
+        if (grp) await resolveAndApplyGroup(grp, false, true);
+      } else {
+        onNotify(`No scriptures in ${selectedTranslation} matched "${raw}".`, 'info');
       }
     } finally {
       setSearchingKw(false);
@@ -447,33 +521,48 @@ export const ManualBibleNav: React.FC<ManualBibleNavProps> = ({
           </label>
         </div>
 
-        {/* Search Bible Reference & Search Keywords */}
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <form onSubmit={handleJumpReference} className="flex gap-1.5">
+        {/* Unified Search for Scripture (abbreviations, GEN 21 4, words, phrases + Double-Enter display) */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <label htmlFor="mbn-search-scripture" className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+              Search for Scripture
+            </label>
+            {enterArmedKey && (
+              <span className="font-mono text-[10px] text-amber-300">
+                Press Enter again → Display on Projector
+              </span>
+            )}
+          </div>
+          <form onSubmit={handleUnifiedSearchSubmit} className="relative flex gap-1.5">
             <input
-              type="text"
-              value={refInput}
-              onChange={(e) => setRefInput(e.target.value)}
-              placeholder="Jump to reference (e.g. Genesis 13:18)…"
-              className="flex-1 rounded-lg border border-charcoal-600 bg-charcoal-950 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
-            />
-            <button
-              type="submit"
-              className="rounded-lg border border-charcoal-600 bg-charcoal-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-charcoal-750"
-            >
-              Go
-            </button>
-          </form>
-
-          <form onSubmit={handleKeywordSearch} className="flex gap-1.5">
-            <input
+              ref={searchInputRef}
+              id="mbn-search-scripture"
               type="search"
-              value={kwInput}
-              onChange={(e) => {
-                setKwInput(e.target.value);
-                if (!e.target.value.trim()) setKwResults([]);
+              autoComplete="off"
+              value={refInput}
+              onFocus={() => setShowRefSugs(true)}
+              onBlur={() => window.setTimeout(() => setShowRefSugs(false), 160)}
+              onChange={(e) => handleSpeedInputChange(e.target.value)}
+              onKeyDown={(e) => {
+                const sugs = getReferenceSuggestions(refInput, 6);
+                if (e.key === 'ArrowDown' && sugs.length > 0) {
+                  e.preventDefault();
+                  setShowRefSugs(true);
+                  setRefSugIdx((i) => Math.min(sugs.length - 1, i + 1));
+                } else if (e.key === 'ArrowUp' && sugs.length > 0) {
+                  e.preventDefault();
+                  setRefSugIdx((i) => Math.max(0, i - 1));
+                } else if (e.key === 'Escape') {
+                  setShowRefSugs(false);
+                } else if (e.key === 'Tab' && refInput.trim()) {
+                  const exp = tryExpandBookPrefix(refInput.trim());
+                  if (exp) {
+                    e.preventDefault();
+                    setRefInput(`${exp.name} `);
+                  }
+                }
               }}
-              placeholder="Search scripture keywords…"
+              placeholder="GEN 21 4, JOS 1 9, PHIL 4 13, or words…"
               className="flex-1 rounded-lg border border-charcoal-600 bg-charcoal-950 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
             />
             <button
@@ -482,23 +571,64 @@ export const ManualBibleNav: React.FC<ManualBibleNavProps> = ({
               className="inline-flex items-center gap-1 rounded-lg border border-charcoal-600 bg-charcoal-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-charcoal-750 disabled:opacity-50"
             >
               <Search className="h-3 w-3" />
-              Find
+              {enterArmedKey ? 'Show' : 'Go'}
             </button>
+            {showRefSugs && refInput.trim().length >= 2 && (() => {
+              const sugs = getReferenceSuggestions(refInput, 6);
+              if (sugs.length === 0) return null;
+              return (
+                <div
+                  role="listbox"
+                  aria-label="Manual Search Suggestions"
+                  className="absolute left-0 right-0 top-full z-20 mt-1 max-h-48 overflow-y-auto rounded-lg border border-charcoal-600 bg-charcoal-950 shadow-xl"
+                >
+                  {sugs.map((s, idx) => (
+                    <button
+                      key={`${s.label}-${s.kind}`}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === refSugIdx}
+                      onMouseDown={async (e) => {
+                        e.preventDefault();
+                        if (s.kind === 'book') {
+                          setRefInput(`${s.book} `);
+                          setShowRefSugs(true);
+                          searchInputRef.current?.focus();
+                        } else {
+                          const grp = await lookupScriptureGroup(selectedTranslation, s.book, s.chapter, s.verseStart, s.verseEnd);
+                          if (grp) {
+                            setRefInput(s.label);
+                            await resolveAndApplyGroup(grp, false, true);
+                          }
+                        }
+                      }}
+                      className={`flex w-full items-center justify-between px-2.5 py-1.5 text-left text-[11.5px] ${
+                        idx === refSugIdx ? 'bg-indigo-600/30 text-white' : 'text-slate-300 hover:bg-charcoal-800'
+                      }`}
+                    >
+                      <span className="font-medium">{s.label}</span>
+                      <span className="font-mono text-[9.5px] uppercase text-indigo-300">{s.kind}</span>
+                    </button>
+                  ))}
+                </div>
+              );
+            })()}
           </form>
         </div>
 
-        {/* Keyword search results strip (only when searching) */}
+        {/* Search results strip (only when searching phrases/words) */}
         {kwResults.length > 0 && (
           <div className="max-h-36 overflow-y-auto rounded-lg border border-indigo-400/30 bg-indigo-500/[0.06] p-2 space-y-1">
             <div className="flex items-center justify-between px-1 pb-1">
               <span className="font-mono text-[10px] text-indigo-300">
-                {kwResults.length} keyword match{kwResults.length === 1 ? '' : 'es'}
+                {kwResults.length} scripture match{kwResults.length === 1 ? '' : 'es'} (click to select · double-click to display)
               </span>
               <button
                 type="button"
                 onClick={() => {
                   setKwResults([]);
-                  setKwInput('');
+                  setRefInput('');
+                  setEnterArmedKey(null);
                 }}
                 className="text-[10px] text-slate-400 hover:text-white"
               >
@@ -510,8 +640,12 @@ export const ManualBibleNav: React.FC<ManualBibleNavProps> = ({
                 key={v.id}
                 type="button"
                 onClick={async () => {
-                  await handleSelectVerseRow(v);
-                  setKwResults([]);
+                  const grp = await lookupScriptureGroup(selectedTranslation, v.book, v.chapter, v.verse);
+                  if (grp) await resolveAndApplyGroup(grp, false, true);
+                }}
+                onDoubleClick={async () => {
+                  const grp = await lookupScriptureGroup(selectedTranslation, v.book, v.chapter, v.verse);
+                  if (grp) await resolveAndApplyGroup(grp, true, true);
                 }}
                 className="flex w-full items-start gap-2 rounded-md px-2 py-1 text-left hover:bg-charcoal-800/80"
               >

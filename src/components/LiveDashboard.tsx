@@ -31,6 +31,8 @@ import {
   Radio,
   Laptop,
   Activity,
+  Smartphone,
+  Tv,
 } from 'lucide-react';
 import {
   DEFAULT_PREFERENCES,
@@ -70,6 +72,7 @@ import {
   BIBLE_BOOKS,
   getReferenceSuggestions,
   parseBibleReference,
+  tryExpandBookPrefix,
   type ReferenceSuggestion,
 } from '../lib/bibleData';
 import type {
@@ -84,6 +87,8 @@ import type {
   HistoryEntry,
   LiveOutputState,
   QueueItem,
+  RemoteCommand,
+  RemoteHostInfo,
   ScriptureGroup,
   ScriptureTheme,
   SpeechProviderId,
@@ -95,6 +100,7 @@ import { ManualBibleNav } from './ManualBibleNav';
 import { ThemeEditorModal } from './ThemeEditorModal';
 import { TranslationsModal } from './TranslationsModal';
 import { SettingsModal } from './SettingsModal';
+import { RemoteHostModal } from './RemoteHostModal';
 import { Logo } from './Logo';
 import { useToast } from '../context/ToastContext';
 
@@ -104,11 +110,11 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 const DETECTION_BADGE: Record<DetectionType, { label: string; cls: string }> = {
-  exact_reference: { label: 'EXACT REF', cls: 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' },
-  exact_quotation: { label: 'QUOTATION', cls: 'border-sky-500/40 bg-sky-500/15 text-sky-300' },
-  bible_story: { label: 'BIBLE STORY', cls: 'border-purple-500/40 bg-purple-500/15 text-purple-300' },
-  semantic_match: { label: 'SEMANTIC', cls: 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300' },
-  related_teaching: { label: 'TEACHING', cls: 'border-amber-500/40 bg-amber-500/15 text-amber-300' },
+  exact_reference: { label: 'AI REF', cls: 'border-amber-400/60 bg-amber-400/20 text-amber-200' },
+  exact_quotation: { label: 'QUOTATION', cls: 'border-yellow-400/50 bg-yellow-400/15 text-yellow-200' },
+  bible_story: { label: 'AI STORY', cls: 'border-yellow-400/50 bg-yellow-400/15 text-yellow-200' },
+  semantic_match: { label: 'AI CONTEXT', cls: 'border-amber-400/40 bg-amber-500/10 text-amber-200' },
+  related_teaching: { label: 'TEACHING', cls: 'border-amber-400/40 bg-amber-500/10 text-amber-200' },
 };
 
 const STATUS_META: Record<DetectionStatus, { label: string; dot: string; cls: string }> = {
@@ -186,22 +192,33 @@ export const LiveDashboard: React.FC = () => {
   const [staged, setStaged] = useState<LiveOutputState['scripture']>(null);
   const [liveState, setLiveState] = useState<LiveOutputState>(() => getDefaultLiveOutputState());
 
-  // Manual Bible Search + Instant Reference Autocomplete
+  // Search for Scripture + Speed-Typing Abbreviations + Double-Enter Display
   const [searchQuery, setSearchQuery] = useState('');
   const [searchBook, setSearchBook] = useState('');
   const [searchResults, setSearchResults] = useState<BibleVerse[]>([]);
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(0);
+  const [enterArmedKey, setEnterArmedKey] = useState<string | null>(null);
+  const leftSearchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Bible Database readiness & Desktop package availability
   const [dbStatus, setDbStatus] = useState<BibleDbStatus>(() => getDbStatus());
   const [desktopZipAvailable, setDesktopZipAvailable] = useState(false);
 
+  // Remote Control LAN Host State (real WebSocket relay when local server is running)
+  const [showRemoteModal, setShowRemoteModal] = useState(false);
+  const [remoteInfo, setRemoteInfo] = useState<RemoteHostInfo | null>(null);
+  const [remoteLoading, setRemoteLoading] = useState(false);
+  const [remoteClients, setRemoteClients] = useState(0);
+  const remoteWsRef = useRef<WebSocket | null>(null);
+  const remoteSearchResultsRef = useRef<BibleVerse[]>([]);
+  const remoteSearchQueryRef = useRef<string>('');
+
   // Modals
   const [showThemes, setShowThemes] = useState(false);
   const [showTranslations, setShowTranslations] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  isModalOpenRef.current = showThemes || showTranslations || showSettings;
+  isModalOpenRef.current = showThemes || showTranslations || showSettings || showRemoteModal;
 
   // Live instant autocomplete suggestions (zero network calls)
   const searchSuggestions = useMemo<ReferenceSuggestion[]>(
@@ -422,7 +439,7 @@ export const LiveDashboard: React.FC = () => {
   const pushLiveScripture = useCallback(
     async (
       scripture: LiveOutputState['scripture'],
-      opts?: { blanked?: boolean; live?: boolean; themeOverride?: ScriptureTheme }
+      opts?: { blanked?: boolean; live?: boolean; projectionOn?: boolean; screenOn?: boolean; themeOverride?: ScriptureTheme }
     ) => {
       const prev = liveStateRef.current.scripture;
       if (
@@ -435,17 +452,21 @@ export const LiveDashboard: React.FC = () => {
           { book: prev.book, chapter: prev.chapter, verseStart: prev.verseStart, verseEnd: prev.verseEnd },
         ];
       }
+      const nextProjOn = opts?.projectionOn ?? opts?.live ?? Boolean(scripture);
+      const nextScreenOn = opts?.screenOn ?? (opts?.blanked !== undefined ? !opts.blanked : liveStateRef.current.screenOn ?? !liveStateRef.current.isBlanked);
       const next: LiveOutputState = {
         scripture,
         theme: opts?.themeOverride || activeThemeRef.current,
-        isLive: opts?.live ?? Boolean(scripture),
-        isBlanked: opts?.blanked ?? false,
-        blankMode: liveStateRef.current.blankMode,
+        isLive: nextProjOn,
+        isBlanked: !nextScreenOn,
+        projectionOn: nextProjOn,
+        screenOn: nextScreenOn,
+        blankMode: 'black',
         updatedAt: Date.now(),
       };
       setLiveState(next);
       publishLiveOutput(next);
-      if (scripture && (opts?.live ?? true)) {
+      if (scripture && nextProjOn && nextScreenOn) {
         await recordHistory({
           reference: scripture.reference,
           translation: scripture.translation,
@@ -571,12 +592,18 @@ export const LiveDashboard: React.FC = () => {
           },
         ]);
         contextRef.current = [...contextRef.current.slice(-7), text];
-        if (prefsRef.current.operatorMode === 'automatic') {
+        // Ambiguous commands ALWAYS ask operator confirmation — even in Automatic Mode!
+        if (prefsRef.current.operatorMode === 'automatic' && !voiceCmd.ambiguous) {
           await executeVoiceNavCommand(voiceCmd);
         } else {
           setPendingVoiceNav(voiceCmd);
           setStatus('waiting');
-          notify(`Voice command ready for approval: "${text}"`, 'info');
+          notify(
+            voiceCmd.ambiguous
+              ? `Please confirm voice command: "${text}"`
+              : `Voice command ready for approval: "${text}"`,
+            'info'
+          );
         }
         return;
       }
@@ -790,44 +817,66 @@ export const LiveDashboard: React.FC = () => {
     }
   };
 
-  const handleStepVerse = async (delta: -1 | 1) => {
-    triggerManualActivity();
-    const current = liveState.scripture || staged || {
-      translation: prefs.defaultTranslation,
-      book: prefs.navBook || 'Genesis',
-      chapter: prefs.navChapter || 13,
-      verseStart: prefs.navVerse || 1,
-      verseEnd: prefs.navVerse || 1,
-    };
-    const grp = await stepScripturePosition(
-      current.translation,
-      current.book,
-      current.chapter,
-      current.verseStart,
-      current.verseEnd,
-      delta === 1 ? 'next-verse' : 'prev-verse'
-    );
-    if (!grp) {
-      notify(delta === 1 ? `Reached the end of ${current.translation}.` : `Already at the start of ${current.translation}.`, 'info');
-      return;
-    }
-    const nextScr = {
-      reference: grp.reference,
-      translation: grp.translation,
-      text: grp.text,
-      book: grp.book,
-      chapter: grp.chapter,
-      verseStart: grp.verseStart,
-      verseEnd: grp.verseEnd,
-    };
-    setStaged(nextScr);
-    updatePrefs({
-      navBook: grp.book,
-      navChapter: grp.chapter,
-      navVerse: grp.verseStart,
-    });
-    if (liveState.isLive) await pushLiveScripture(nextScr);
-  };
+  const handleStepVerse = useCallback(
+    async (delta: -1 | 1, kind: 'verse' | 'chapter' = 'verse', alsoUpdateLive = true) => {
+      triggerManualActivity();
+      const current = staged || liveStateRef.current.scripture || {
+        translation: prefsRef.current.defaultTranslation,
+        book: prefsRef.current.navBook || 'Genesis',
+        chapter: prefsRef.current.navChapter || 13,
+        verseStart: prefsRef.current.navVerse || 1,
+        verseEnd: prefsRef.current.navVerse || 1,
+      };
+      const op =
+        kind === 'chapter'
+          ? delta === 1
+            ? 'next-chapter'
+            : 'prev-chapter'
+          : delta === 1
+            ? 'next-verse'
+            : 'prev-verse';
+      const grp = await stepScripturePosition(
+        current.translation,
+        current.book,
+        current.chapter,
+        current.verseStart,
+        current.verseEnd,
+        op
+      );
+      if (!grp) {
+        notify(
+          delta === 1
+            ? `Reached the end of ${current.translation}.`
+            : `Already at the start of ${current.translation}.`,
+          'info'
+        );
+        return;
+      }
+      const nextScr = {
+        reference: grp.reference,
+        translation: grp.translation,
+        text: grp.text,
+        book: grp.book,
+        chapter: grp.chapter,
+        verseStart: grp.verseStart,
+        verseEnd: grp.verseEnd,
+      };
+      setStaged(nextScr);
+      await updatePrefs({
+        navBook: grp.book,
+        navChapter: grp.chapter,
+        navVerse: grp.verseStart,
+      });
+      const projOn = liveStateRef.current.projectionOn ?? liveStateRef.current.isLive;
+      if (alsoUpdateLive && projOn) {
+        await pushLiveScripture(nextScr, {
+          projectionOn: true,
+          screenOn: liveStateRef.current.screenOn ?? !liveStateRef.current.isBlanked,
+        });
+      }
+    },
+    [notify, pushLiveScripture, staged, triggerManualActivity, updatePrefs]
+  );
 
   const handleQueueScriptureGroup = async (grp: ScriptureGroup, displayNow = false) => {
     triggerManualActivity();
@@ -859,17 +908,27 @@ export const LiveDashboard: React.FC = () => {
     };
     setStaged(scr);
     if (displayNow) {
-      await pushLiveScripture(scr);
+      await pushLiveScripture(scr, {
+        projectionOn: true,
+        screenOn: liveStateRef.current.screenOn ?? true,
+      });
       notify(`Displayed ${grp.reference}`, 'success');
     } else {
       notify(`Added ${grp.reference} to Scripture Queue`, 'success');
     }
   };
 
-  const handleSelectSearchSuggestion = async (sug: ReferenceSuggestion) => {
+  // Double-Enter workflow: 1st Enter selects/previews without overwriting live projector;
+  // 2nd consecutive Enter on the same resolved scripture sends it to the projector immediately!
+  const handleSelectSearchSuggestion = async (sug: ReferenceSuggestion, displayNow = false) => {
     triggerManualActivity();
-    setShowSuggestions(false);
-    setSearchQuery(sug.label);
+    if (sug.kind === 'book') {
+      setSearchQuery(`${sug.book} `);
+      setEnterArmedKey(null);
+      setShowSuggestions(true);
+      leftSearchInputRef.current?.focus();
+      return;
+    }
     const code = prefsRef.current.defaultTranslation;
     await ensureTranslationReady(code).catch(() => {});
     const grp = await lookupScriptureGroup(code, sug.book, sug.chapter, sug.verseStart, sug.verseEnd);
@@ -877,6 +936,8 @@ export const LiveDashboard: React.FC = () => {
       notify(`${sug.label} is not available in ${code}.`, 'error');
       return;
     }
+    const key = `${grp.translation}|${grp.book}|${grp.chapter}|${grp.verseStart}|${grp.verseEnd}`;
+    const shouldDisplay = displayNow || enterArmedKey === key;
     const scr = {
       reference: grp.reference,
       translation: grp.translation,
@@ -886,11 +947,282 @@ export const LiveDashboard: React.FC = () => {
       verseStart: grp.verseStart,
       verseEnd: grp.verseEnd,
     };
+    setSearchQuery(sug.label);
+    setShowSuggestions(false);
     setStaged(scr);
     await updatePrefs({ navBook: grp.book, navChapter: grp.chapter, navVerse: grp.verseStart });
-    if (liveState.isLive) await pushLiveScripture(scr);
-    notify(`Loaded ${grp.reference} (${grp.translation})`, 'success');
+    if (shouldDisplay) {
+      await pushLiveScripture(scr, {
+        projectionOn: true,
+        screenOn: liveStateRef.current.screenOn ?? true,
+      });
+      setEnterArmedKey(null);
+      notify(`Displayed ${grp.reference} (${grp.translation})`, 'success');
+    } else {
+      setEnterArmedKey(key);
+      notify(`Selected ${grp.reference} — press Enter again to display on projector.`, 'info');
+    }
+    leftSearchInputRef.current?.focus();
   };
+
+  // Global keyboard arrow navigation (ArrowRight = Next Verse, ArrowLeft = Previous Verse)
+  // Strictly ignored while typing inside inputs/textareas/selects/contentEditable or open modals.
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (isModalOpenRef.current || e.altKey || e.ctrlKey || e.metaKey) return;
+      const tgt = e.target as HTMLElement | null;
+      const tag = tgt?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || tgt?.isContentEditable) return;
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        handleStepVerse(1, 'verse', true);
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        handleStepVerse(-1, 'verse', true);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, [handleStepVerse]);
+
+  // Helper to broadcast fresh host state to all paired phone/iPad remotes
+  const pushRemoteSyncSnapshot = useCallback(() => {
+    const ws = remoteWsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const projOn = liveStateRef.current.projectionOn ?? liveStateRef.current.isLive;
+    const scrOn = liveStateRef.current.screenOn ?? !liveStateRef.current.isBlanked;
+    ws.send(
+      JSON.stringify({
+        type: 'sync-state',
+        state: {
+          translation: prefsRef.current.defaultTranslation,
+          selected: staged,
+          displayed: liveStateRef.current.scripture,
+          projectionOn: projOn,
+          screenOn: scrOn,
+          books: BIBLE_BOOKS.map((b) => b.name),
+          searchQuery: remoteSearchQueryRef.current,
+          searchResults: remoteSearchResultsRef.current.slice(0, 12),
+          updatedAt: Date.now(),
+        },
+      })
+    );
+  }, [staged]);
+
+  // Load real LAN remote info when app boots (honestly reports unsupported on static browser-only cloud)
+  const fetchRemoteInfo = useCallback(async () => {
+    setRemoteLoading(true);
+    try {
+      const r = await fetch('/api/remote/info');
+      if (!r.ok) throw new Error('no-local-host');
+      const data = (await r.json()) as RemoteHostInfo;
+      setRemoteInfo(data);
+      setRemoteClients(data.connectedClients || 0);
+    } catch {
+      setRemoteInfo({
+        hostSupported: false,
+        enabled: false,
+        port: 0,
+        lanUrls: [],
+        primaryUrl: '',
+        qrDataUrl: '',
+        pairingCode: '',
+        connectedClients: 0,
+      });
+    } finally {
+      setRemoteLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchRemoteInfo();
+  }, [fetchRemoteInfo]);
+
+  const handleRemoteToggle = useCallback(
+    async (payload: { enabled?: boolean; regenerateCode?: boolean }) => {
+      setRemoteLoading(true);
+      try {
+        const r = await fetch('/api/remote/toggle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!r.ok) throw new Error('Could not update remote host');
+        const data = (await r.json()) as RemoteHostInfo;
+        setRemoteInfo(data);
+        setRemoteClients(data.connectedClients || 0);
+        if (payload.regenerateCode) notify('Generated fresh pairing code & QR.', 'success');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : 'Remote host toggle failed', 'error');
+      } finally {
+        setRemoteLoading(false);
+      }
+    },
+    [notify]
+  );
+
+  useEffect(() => {
+    pushRemoteSyncSnapshot();
+  }, [pushRemoteSyncSnapshot, liveState, prefs.defaultTranslation, staged]);
+
+  const executeRemoteCommand = useCallback(
+    async (cmd: RemoteCommand) => {
+      const code = prefsRef.current.defaultTranslation;
+      if (cmd.type === 'request-state') {
+        pushRemoteSyncSnapshot();
+        return;
+      }
+      if (cmd.type === 'projection-on') {
+        const target = liveStateRef.current.scripture || staged;
+        if (target) {
+          await pushLiveScripture(target, { projectionOn: true, screenOn: liveStateRef.current.screenOn ?? true });
+        }
+        return;
+      }
+      if (cmd.type === 'projection-off') {
+        await pushLiveScripture(liveStateRef.current.scripture || staged, {
+          projectionOn: false,
+          screenOn: liveStateRef.current.screenOn ?? true,
+        });
+        return;
+      }
+      if (cmd.type === 'screen-on') {
+        await pushLiveScripture(liveStateRef.current.scripture || staged, {
+          projectionOn: liveStateRef.current.projectionOn ?? liveStateRef.current.isLive,
+          screenOn: true,
+        });
+        return;
+      }
+      if (cmd.type === 'screen-off') {
+        await pushLiveScripture(liveStateRef.current.scripture || staged, {
+          projectionOn: liveStateRef.current.projectionOn ?? liveStateRef.current.isLive,
+          screenOn: false,
+        });
+        return;
+      }
+      if (cmd.type === 'next-verse') return handleStepVerse(1, 'verse', true);
+      if (cmd.type === 'prev-verse') return handleStepVerse(-1, 'verse', true);
+      if (cmd.type === 'next-chapter') return handleStepVerse(1, 'chapter', true);
+      if (cmd.type === 'prev-chapter') return handleStepVerse(-1, 'chapter', true);
+      if (cmd.type === 'switch-translation' && cmd.translation) {
+        const t = String(cmd.translation);
+        await ensureTranslationReady(t).catch(() => {});
+        await updatePrefs({ defaultTranslation: t });
+        const refSrc = staged || liveStateRef.current.scripture;
+        if (refSrc) {
+          const grp = await lookupScriptureGroup(t, refSrc.book, refSrc.chapter, refSrc.verseStart, refSrc.verseEnd);
+          if (grp) {
+            const scr = {
+              reference: grp.reference,
+              translation: grp.translation,
+              text: grp.text,
+              book: grp.book,
+              chapter: grp.chapter,
+              verseStart: grp.verseStart,
+              verseEnd: grp.verseEnd,
+            };
+            setStaged(scr);
+            if (liveStateRef.current.projectionOn ?? liveStateRef.current.isLive) {
+              await pushLiveScripture(scr, {
+                projectionOn: true,
+                screenOn: liveStateRef.current.screenOn ?? true,
+              });
+            }
+          }
+        }
+        return;
+      }
+      if (cmd.type === 'search' && cmd.query !== undefined) {
+        const q = String(cmd.query).trim();
+        remoteSearchQueryRef.current = q;
+        if (!q) {
+          remoteSearchResultsRef.current = [];
+          pushRemoteSyncSnapshot();
+          return;
+        }
+        const parsed = parseBibleReference(q);
+        if (parsed) {
+          const nums = parsed.verseSpec.split('-').map((n) => parseInt(n.trim(), 10));
+          const grp = await lookupScriptureGroup(code, parsed.book, parsed.chapter, nums[0] || 1, nums[1] || nums[0] || 1);
+          remoteSearchResultsRef.current = grp ? grp.verses : [];
+        } else {
+          remoteSearchResultsRef.current = await searchBibleVerses(code, q, undefined, 12);
+        }
+        pushRemoteSyncSnapshot();
+        return;
+      }
+      if (cmd.type === 'select-verse' || cmd.type === 'display-scripture') {
+        const book = String(cmd.book || '');
+        const ch = Number(cmd.chapter || 1);
+        const vs = Number(cmd.verseStart || 1);
+        const ve = Number(cmd.verseEnd || vs);
+        if (!book) {
+          if (cmd.type === 'display-scripture' && staged) {
+            await pushLiveScripture(staged, {
+              projectionOn: true,
+              screenOn: liveStateRef.current.screenOn ?? true,
+            });
+          }
+          return;
+        }
+        const grp = await lookupScriptureGroup(code, book, ch, vs, ve);
+        if (!grp) return;
+        const scr = {
+          reference: grp.reference,
+          translation: grp.translation,
+          text: grp.text,
+          book: grp.book,
+          chapter: grp.chapter,
+          verseStart: grp.verseStart,
+          verseEnd: grp.verseEnd,
+        };
+        setStaged(scr);
+        await updatePrefs({ navBook: grp.book, navChapter: grp.chapter, navVerse: grp.verseStart });
+        if (cmd.type === 'display-scripture') {
+          await pushLiveScripture(scr, {
+            projectionOn: true,
+            screenOn: liveStateRef.current.screenOn ?? true,
+          });
+        }
+      }
+    },
+    [handleStepVerse, pushLiveScripture, pushRemoteSyncSnapshot, staged, updatePrefs]
+  );
+
+  const execRemoteRef = useRef(executeRemoteCommand);
+  execRemoteRef.current = executeRemoteCommand;
+
+  useEffect(() => {
+    if (!remoteInfo?.hostSupported || !remoteInfo.enabled) {
+      remoteWsRef.current?.close();
+      remoteWsRef.current = null;
+      return;
+    }
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws/remote?role=host`);
+    remoteWsRef.current = ws;
+    ws.onopen = () => {
+      pushRemoteSyncSnapshot();
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data));
+        if (msg.type === 'remote-clients') {
+          setRemoteClients(Number(msg.count || 0));
+        } else if (msg.type === 'command' && msg.command) {
+          execRemoteRef.current(msg.command as RemoteCommand);
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    };
+    ws.onclose = () => {
+      if (remoteWsRef.current === ws) remoteWsRef.current = null;
+    };
+    return () => {
+      ws.close();
+    };
+  }, [remoteInfo?.hostSupported, remoteInfo?.enabled, remoteInfo?.pairingCode, pushRemoteSyncSnapshot]);
 
   const handleSwitchLiveTranslation = async (code: string) => {
     try {
@@ -964,8 +1296,8 @@ export const LiveDashboard: React.FC = () => {
       parts.push(
         <mark
           key={idx}
-          className="rounded bg-indigo-500/30 border border-indigo-400/40 px-1 text-indigo-100"
-          title={`Detected: ${h.label}`}
+          className="rounded bg-amber-400/25 border border-amber-400/55 px-1 text-amber-100"
+          title={`AI Detected: ${h.label}`}
         >
           {seg.text.slice(h.start, h.end)}
         </mark>
@@ -1038,6 +1370,25 @@ export const LiveDashboard: React.FC = () => {
           >
             <Palette className="h-3.5 w-3.5 text-purple-400" />
             <span className="hidden sm:inline">Themes</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              fetchRemoteInfo();
+              setShowRemoteModal(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-charcoal-600 bg-charcoal-850 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-charcoal-800 hover:text-white"
+            title="Pair Phone or iPad Remote Control on church Wi-Fi"
+          >
+            <Smartphone className="h-3.5 w-3.5 text-indigo-400" />
+            <span className="hidden sm:inline">Remote</span>
+            {remoteClients > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-bold text-emerald-300">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                {remoteClients}
+              </span>
+            )}
           </button>
 
           <button
@@ -1314,27 +1665,47 @@ export const LiveDashboard: React.FC = () => {
             )}
           </section>
 
-          {/* Fast Manual Bible Search (always usable while AI is listening!) */}
+          {/* Fast Unified Search for Scripture (abbreviations, speed-typing, words/phrases, Double-Enter display) */}
           <section className="flex flex-1 flex-col rounded-xl border border-charcoal-750 bg-charcoal-850 overflow-hidden min-h-[300px]">
             <div className="border-b border-charcoal-750 p-3 space-y-2">
               <div className="flex items-center justify-between">
                 <span className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-200">
                   <Search className="h-3.5 w-3.5 text-indigo-400" />
-                  Manual Bible Search
+                  Search for Scripture
                 </span>
                 <span className="font-mono text-[10px] text-indigo-300">{prefs.defaultTranslation}</span>
               </div>
+              {enterArmedKey && (
+                <div className="rounded-md border border-amber-400/45 bg-amber-400/10 px-2 py-1 font-mono text-[9.5px] text-amber-200">
+                  Press Enter again → Display on Projector
+                </div>
+              )}
               <div className="relative">
                 <input
+                  ref={leftSearchInputRef}
                   type="search"
-                  aria-label="Manual Bible Search"
+                  aria-label="Search for Scripture"
+                  autoComplete="off"
                   value={searchQuery}
                   onFocus={() => setShowSuggestions(true)}
                   onBlur={() => window.setTimeout(() => setShowSuggestions(false), 160)}
                   onChange={(e) => {
-                    setSearchQuery(e.target.value);
+                    const val = e.target.value;
+                    setEnterArmedKey(null);
                     setActiveSuggestionIdx(0);
                     setShowSuggestions(true);
+                    // Instant ambiguity-safe abbreviation expansion on Space: "GEN " -> "Genesis "
+                    if (val.endsWith(' ')) {
+                      const trimmed = val.trim();
+                      if (/^(?:[1-3]\s*)?[A-Za-z.]+$/.test(trimmed)) {
+                        const expanded = tryExpandBookPrefix(trimmed);
+                        if (expanded) {
+                          setSearchQuery(`${expanded.name} `);
+                          return;
+                        }
+                      }
+                    }
+                    setSearchQuery(val);
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'ArrowDown' && searchSuggestions.length > 0) {
@@ -1346,15 +1717,24 @@ export const LiveDashboard: React.FC = () => {
                       setActiveSuggestionIdx((i) => Math.max(0, i - 1));
                     } else if (e.key === 'Escape') {
                       setShowSuggestions(false);
+                    } else if (e.key === 'Tab' && searchQuery.trim()) {
+                      const exp = tryExpandBookPrefix(searchQuery.trim());
+                      if (exp) {
+                        e.preventDefault();
+                        setSearchQuery(`${exp.name} `);
+                      }
                     } else if (e.key === 'Enter') {
                       e.preventDefault();
-                      if (showSuggestions && searchSuggestions[activeSuggestionIdx]) {
-                        handleSelectSearchSuggestion(searchSuggestions[activeSuggestionIdx]);
-                      } else {
-                        const parsed = parseBibleReference(searchQuery);
-                        if (parsed) {
-                          const nums = parsed.verseSpec.split('-').map((n) => parseInt(n.trim(), 10));
-                          handleSelectSearchSuggestion({
+                      const activeSug = showSuggestions ? searchSuggestions[activeSuggestionIdx] : null;
+                      if (activeSug) {
+                        handleSelectSearchSuggestion(activeSug, false);
+                        return;
+                      }
+                      const parsed = parseBibleReference(searchQuery);
+                      if (parsed) {
+                        const nums = parsed.verseSpec.split('-').map((n) => parseInt(n.trim(), 10));
+                        handleSelectSearchSuggestion(
+                          {
                             label: `${parsed.book} ${parsed.chapter}:${parsed.verseSpec}`,
                             subtitle: parsed.hasExplicitVerse ? 'Exact reference' : 'Open chapter',
                             book: parsed.book,
@@ -1362,12 +1742,36 @@ export const LiveDashboard: React.FC = () => {
                             verseStart: nums[0] || 1,
                             verseEnd: nums[1] || nums[0] || 1,
                             kind: parsed.hasExplicitVerse ? 'exact' : 'chapter',
-                          });
-                        }
+                          },
+                          false
+                        );
+                        return;
+                      }
+                      const exp = tryExpandBookPrefix(searchQuery.trim());
+                      if (exp && !searchQuery.includes(' ')) {
+                        setSearchQuery(`${exp.name} `);
+                        setShowSuggestions(true);
+                        return;
+                      }
+                      if (searchResults.length > 0) {
+                        const top = searchResults[0];
+                        const key = `${top.translation}|${top.book}|${top.chapter}|${top.verse}|${top.verse}`;
+                        handleSelectSearchSuggestion(
+                          {
+                            label: `${top.book} ${top.chapter}:${top.verse}`,
+                            subtitle: 'Search result',
+                            book: top.book,
+                            chapter: top.chapter,
+                            verseStart: top.verse,
+                            verseEnd: top.verse,
+                            kind: 'exact',
+                          },
+                          enterArmedKey === key
+                        );
                       }
                     }
                   }}
-                  placeholder="GN 13:1, PS 23, John 3 16, grace…"
+                  placeholder="GEN 21 4, JOS 1 9, PHIL 4 13, grace…"
                   className="w-full rounded-lg border border-charcoal-600 bg-charcoal-900 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
                 />
                 {showSuggestions && searchSuggestions.length > 0 && (
@@ -1639,12 +2043,26 @@ export const LiveDashboard: React.FC = () => {
                     >
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <h3 className="text-sm font-semibold text-white">{item.reference}</h3>
+                          <h3
+                            className={`rounded px-1.5 py-0.5 text-sm font-semibold ${
+                              item.reason === 'Selected via Manual Bible Navigation'
+                                ? 'text-white'
+                                : 'border border-amber-400/50 bg-amber-400/20 text-amber-100'
+                            }`}
+                          >
+                            {item.reference}
+                          </h3>
                           <span className="rounded bg-charcoal-750 px-1.5 py-0.5 font-mono text-[10px] text-indigo-300">
                             {item.translation}
                           </span>
-                          <span className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${badge.cls}`}>
-                            {badge.label}
+                          <span
+                            className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${
+                              item.reason === 'Selected via Manual Bible Navigation'
+                                ? 'border-indigo-400/40 bg-indigo-500/15 text-indigo-200'
+                                : badge.cls
+                            }`}
+                          >
+                            {item.reason === 'Selected via Manual Bible Navigation' ? 'MANUAL' : badge.label}
                           </span>
                           <span className="font-mono text-[10px] font-semibold text-emerald-400">
                             {item.confidence}%
@@ -1802,6 +2220,8 @@ export const LiveDashboard: React.FC = () => {
               });
             }}
             onSelectVersePreview={(grp) => {
+              // Strictly separate Selected (preview) vs Displayed (live projector):
+              // Browsing books/chapters/verses NEVER accidentally overwrites the live projector!
               triggerManualActivity();
               setStaged({
                 reference: grp.reference,
@@ -1812,18 +2232,6 @@ export const LiveDashboard: React.FC = () => {
                 verseStart: grp.verseStart,
                 verseEnd: grp.verseEnd,
               });
-              // Keep Live Projector in sync when operator steps verses while live
-              if (liveState.isLive && grp.book === liveState.scripture?.book) {
-                pushLiveScripture({
-                  reference: grp.reference,
-                  translation: grp.translation,
-                  text: grp.text,
-                  book: grp.book,
-                  chapter: grp.chapter,
-                  verseStart: grp.verseStart,
-                  verseEnd: grp.verseEnd,
-                });
-              }
             }}
             onAddToQueue={(grp) => handleQueueScriptureGroup(grp, false)}
             onDisplayOnProjector={(grp) => handleQueueScriptureGroup(grp, true)}
@@ -1847,11 +2255,11 @@ export const LiveDashboard: React.FC = () => {
                   }`}
                 />
                 <span className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.14em] text-slate-200">
-                  {liveState.isLive
-                    ? liveState.isBlanked
-                      ? 'Projector · Blanked'
-                      : 'Projector · On Air'
-                    : 'Projector · Standby'}
+                  {!(liveState.screenOn ?? !liveState.isBlanked)
+                    ? 'Projector · Screen OFF'
+                    : (liveState.projectionOn ?? liveState.isLive)
+                      ? 'Projector · Projection ON'
+                      : 'Projector · Projection OFF'}
                 </span>
               </div>
               <span className="font-mono text-[10px] text-slate-500">16:9</span>
@@ -1859,65 +2267,187 @@ export const LiveDashboard: React.FC = () => {
 
             <div
               className={`overflow-hidden rounded-xl bg-black ${
-                liveState.isLive
-                  ? liveState.isBlanked
-                    ? 'shadow-tally-blank'
-                    : 'shadow-tally-live'
-                  : 'shadow-tally-idle'
+                !(liveState.screenOn ?? !liveState.isBlanked)
+                  ? 'shadow-tally-blank'
+                  : (liveState.projectionOn ?? liveState.isLive)
+                    ? 'shadow-tally-live'
+                    : 'shadow-tally-idle'
               }`}
             >
               <SlideCanvas
                 scripture={liveState.scripture}
                 theme={liveState.theme}
-                isLive={liveState.isLive}
-                isBlanked={liveState.isBlanked}
-                blankMode={liveState.blankMode}
-                isStandby={!liveState.isLive || !liveState.scripture}
+                isLive={liveState.projectionOn ?? liveState.isLive}
+                isBlanked={!(liveState.screenOn ?? !liveState.isBlanked)}
+                blankMode="black"
+                isStandby={
+                  (liveState.screenOn ?? !liveState.isBlanked) &&
+                  (!(liveState.projectionOn ?? liveState.isLive) || !liveState.scripture)
+                }
                 churchLabel={prefs.churchLabel}
               />
             </div>
 
-            {/* Live Transport Buttons */}
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => handleStepVerse(-1)}
-                className="rounded-lg border border-charcoal-600 bg-charcoal-800 py-1.5 text-xs font-medium text-slate-200 hover:bg-charcoal-750"
-              >
-                ← Prev Verse
-              </button>
-              <button
-                type="button"
-                onClick={() => handleStepVerse(1)}
-                className="rounded-lg border border-charcoal-600 bg-charcoal-800 py-1.5 text-xs font-medium text-slate-200 hover:bg-charcoal-750"
-              >
-                Next Verse →
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  pushLiveScripture(liveState.scripture, {
-                    live: liveState.isLive,
-                    blanked: !liveState.isBlanked,
-                  })
-                }
-                className={`inline-flex items-center justify-center gap-1.5 rounded-lg border py-1.5 text-xs font-semibold ${
-                  liveState.isBlanked
-                    ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
-                    : 'border-charcoal-600 bg-charcoal-800 text-slate-200 hover:border-amber-400/40'
-                }`}
-              >
-                {liveState.isBlanked ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                {liveState.isBlanked ? 'Restore Screen' : 'Blank Screen'}
-              </button>
-              <button
-                type="button"
-                onClick={() => pushLiveScripture(null, { live: false, blanked: false })}
-                className="rounded-lg border border-charcoal-600 bg-charcoal-800 py-1.5 text-xs font-medium text-slate-300 hover:border-red-500/40 hover:text-red-200"
-              >
-                Clear / Standby
-              </button>
-            </div>
+            {/* Live Transport Buttons: Prev/Next + Projection ON/OFF + Screen ON/OFF (preserves selected/displayed verse & window!) */}
+            {(() => {
+              const projOn = liveState.projectionOn ?? liveState.isLive;
+              const scrOn = liveState.screenOn ?? !liveState.isBlanked;
+              return (
+                <>
+                  <div className="flex items-center justify-between rounded-lg border border-charcoal-750 bg-charcoal-900 px-2.5 py-1.5 font-mono text-[10px]">
+                    <span className="flex items-center gap-1.5 text-slate-400">
+                      <Tv className="h-3 w-3 text-indigo-400" />
+                      Projection:{' '}
+                      <strong className={projOn ? 'text-emerald-300' : 'text-amber-300'}>
+                        {projOn ? 'ON' : 'OFF'}
+                      </strong>
+                    </span>
+                    <span className="text-slate-400">
+                      Screen:{' '}
+                      <strong className={scrOn ? 'text-emerald-300' : 'text-red-300'}>
+                        {scrOn ? 'ON' : 'OFF'}
+                      </strong>
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleStepVerse(-1)}
+                      className="rounded-lg border border-charcoal-600 bg-charcoal-800 py-1.5 text-xs font-medium text-slate-200 hover:bg-charcoal-750"
+                    >
+                      ← Prev Verse
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleStepVerse(1)}
+                      className="rounded-lg border border-charcoal-600 bg-charcoal-800 py-1.5 text-xs font-medium text-slate-200 hover:bg-charcoal-750"
+                    >
+                      Next Verse →
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!liveState.scripture && !staged}
+                      onClick={() =>
+                        pushLiveScripture(liveState.scripture || staged, {
+                          projectionOn: true,
+                          screenOn: scrOn,
+                        })
+                      }
+                      className={`inline-flex items-center justify-center gap-1 rounded-lg border py-1.5 text-[11px] font-semibold disabled:opacity-40 ${
+                        projOn
+                          ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                          : 'border-charcoal-600 bg-charcoal-800 text-slate-200 hover:border-emerald-500/40'
+                      }`}
+                    >
+                      Projection ON
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        pushLiveScripture(liveState.scripture || staged, {
+                          projectionOn: false,
+                          screenOn: scrOn,
+                        })
+                      }
+                      className={`inline-flex items-center justify-center gap-1 rounded-lg border py-1.5 text-[11px] font-semibold ${
+                        !projOn
+                          ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+                          : 'border-charcoal-600 bg-charcoal-800 text-slate-200 hover:border-amber-400/40'
+                      }`}
+                    >
+                      Projection OFF
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        pushLiveScripture(liveState.scripture || staged, {
+                          projectionOn: projOn,
+                          screenOn: true,
+                        })
+                      }
+                      className={`inline-flex items-center justify-center gap-1 rounded-lg border py-1.5 text-[11px] font-semibold ${
+                        scrOn
+                          ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                          : 'border-charcoal-600 bg-charcoal-800 text-slate-200 hover:border-emerald-500/40'
+                      }`}
+                    >
+                      <Eye className="h-3 w-3" />
+                      Screen ON
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        pushLiveScripture(liveState.scripture || staged, {
+                          projectionOn: projOn,
+                          screenOn: false,
+                        })
+                      }
+                      className={`inline-flex items-center justify-center gap-1 rounded-lg border py-1.5 text-[11px] font-semibold ${
+                        !scrOn
+                          ? 'border-red-500/50 bg-red-500/20 text-red-200'
+                          : 'border-charcoal-600 bg-charcoal-800 text-slate-200 hover:border-red-500/40'
+                      }`}
+                    >
+                      <EyeOff className="h-3 w-3" />
+                      Screen OFF
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
+
+            {/* Reference Detection Strip (shifted to right panel, YELLOW highlight for AI-detected refs) */}
+            {queue.some((q) => q.reason !== 'Selected via Manual Bible Navigation') && (
+              <div className="rounded-lg border border-amber-400/35 bg-amber-400/[0.06] p-2 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-[9.5px] font-semibold uppercase tracking-wider text-amber-300">
+                    Reference Detection
+                  </span>
+                  <span className="font-mono text-[9px] text-amber-200/80">
+                    {queue.filter((q) => q.reason !== 'Selected via Manual Bible Navigation').length} AI
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {queue
+                    .filter((q) => q.reason !== 'Selected via Manual Bible Navigation')
+                    .slice(0, 6)
+                    .map((item) => (
+                      <button
+                        key={`rd-${item.id}`}
+                        type="button"
+                        onClick={() => {
+                          triggerManualActivity();
+                          setStaged({
+                            reference: item.reference,
+                            translation: item.translation,
+                            text: item.text,
+                            book: item.book,
+                            chapter: item.chapter,
+                            verseStart: item.verseStart,
+                            verseEnd: item.verseEnd,
+                          });
+                        }}
+                        onDoubleClick={() => {
+                          triggerManualActivity();
+                          pushLiveScripture({
+                            reference: item.reference,
+                            translation: item.translation,
+                            text: item.text,
+                            book: item.book,
+                            chapter: item.chapter,
+                            verseStart: item.verseStart,
+                            verseEnd: item.verseEnd,
+                          });
+                        }}
+                        className="rounded border border-amber-400/55 bg-amber-400/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-100 hover:bg-amber-400/30"
+                        title={`${item.detectionType} · Click to preview · Double-click to display`}
+                      >
+                        {item.reference}
+                      </button>
+                    ))}
+                </div>
+              </div>
+            )}
           </section>
 
           {/* STAGED PREVIEW */}
@@ -2131,6 +2661,17 @@ export const LiveDashboard: React.FC = () => {
             verseEnd: grp.verseEnd,
           })
         }
+        notify={notify}
+      />
+
+      <RemoteHostModal
+        open={showRemoteModal}
+        onClose={() => setShowRemoteModal(false)}
+        info={remoteInfo ? { ...remoteInfo, connectedClients: remoteClients } : null}
+        loading={remoteLoading}
+        onToggleEnabled={(enabled) => handleRemoteToggle({ enabled })}
+        onRegenerateCode={() => handleRemoteToggle({ regenerateCode: true })}
+        onRefresh={fetchRemoteInfo}
         notify={notify}
       />
 

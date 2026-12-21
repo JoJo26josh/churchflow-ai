@@ -440,6 +440,16 @@ export const TranslationsModal: React.FC<TranslationsModalProps> = ({
                 className="w-full rounded-lg border border-charcoal-600 bg-charcoal-850 p-3 font-mono text-xs text-slate-200 placeholder:text-slate-500"
               />
 
+              <div className="rounded-lg border border-charcoal-750 bg-charcoal-900/80 p-3 text-[10.5px] leading-relaxed text-slate-400">
+                <div className="mb-1 font-semibold text-slate-200">Controlled Book Abbreviation Validation</div>
+                <p>
+                  Imported books are validated against the canonical 66-book Bible list and standard abbreviations (invalid book names or out-of-range chapters are safely skipped):
+                </p>
+                <p className="mt-1 font-mono text-[10px] text-indigo-300">
+                  GEN=Genesis · EXO=Exodus · JOS=Joshua · PSA=Psalms · MAT=Matthew · JHN=John · ROM=Romans · 1CO=1 Corinthians · PHP=Philippians · REV=Revelation
+                </p>
+              </div>
+
               <label className="flex cursor-pointer items-start gap-2 text-xs text-slate-300">
                 <input
                   type="checkbox"

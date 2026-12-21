@@ -55,7 +55,9 @@ export const ProjectorOutput: React.FC = () => {
     };
   }, [revealBriefly, toggleFullscreen]);
 
-  const isStandby = !liveState.isLive || !liveState.scripture;
+  const projOn = liveState.projectionOn ?? liveState.isLive;
+  const screenOn = liveState.screenOn ?? !liveState.isBlanked;
+  const isStandby = !projOn || !liveState.scripture;
 
   return (
     <div
@@ -77,10 +79,10 @@ export const ProjectorOutput: React.FC = () => {
         <SlideCanvas
           scripture={liveState.scripture}
           theme={liveState.theme}
-          isLive={liveState.isLive}
-          isBlanked={liveState.isBlanked}
-          blankMode={liveState.blankMode}
-          isStandby={isStandby}
+          isLive={projOn}
+          isBlanked={!screenOn}
+          blankMode="black"
+          isStandby={screenOn && isStandby}
           transitionKey={`${liveState.scripture?.reference}-${liveState.scripture?.translation}-${liveState.theme.id}`}
           className="h-full w-full"
         />

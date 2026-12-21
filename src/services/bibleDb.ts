@@ -1,6 +1,6 @@
 import { KJV_VERSES } from '../data/kjv';
 import { BUILTIN_THEMES } from '../data/themes';
-import { BIBLE_BOOKS, parseBibleReference } from '../lib/bibleData';
+import { BIBLE_BOOKS, parseBibleReference, validateAndCanonicalizeBook } from '../lib/bibleData';
 import type {
   AppPreferences,
   BibleDbStatus,
@@ -923,12 +923,16 @@ export async function importCustomTranslation(payload: ImportBiblePayload): Prom
     const v = Number(vRaw);
     const text = String(textRaw || '').trim();
     const book = String(bookRaw || '').trim();
-    if (!book || !Number.isInteger(ch) || ch < 1 || !Number.isInteger(v) || v < 1 || !text) {
+    if (!book || !Number.isInteger(ch) || ch < 1 || !Number.isInteger(v) || v < 1 || v > 176 || !text) {
       skippedLines++;
       return;
     }
-    const normalized = parseBibleReference(`${book} ${ch}:${v}`);
-    const canonBook = normalized?.book || book;
+    const meta = validateAndCanonicalizeBook(book);
+    if (!meta || ch > meta.chapters) {
+      skippedLines++;
+      return;
+    }
+    const canonBook = meta.name;
     parsedVerses.push({
       id: makeVerseId(code, canonBook, ch, v),
       translation: code,
@@ -952,24 +956,45 @@ export async function importCustomTranslation(payload: ImportBiblePayload): Prom
     }
     for (const row of arr) {
       const r = row as Record<string, unknown>;
-      pushVerse(String(r.book || ''), r.chapter, r.verse, r.text);
+      const refStr = typeof r.reference === 'string' ? r.reference : '';
+      if (refStr && !r.book) {
+        const parsedRef = parseBibleReference(refStr);
+        if (parsedRef) {
+          pushVerse(parsedRef.book, parsedRef.chapter, parsedRef.verseSpec.split('-')[0], r.text);
+        } else {
+          skippedLines++;
+        }
+      } else {
+        pushVerse(String(r.book || ''), r.chapter, r.verse, r.text);
+      }
     }
   } else if (payload.format === 'csv') {
     const lines = sourceText.split(/\r?\n/).filter((l) => l.trim());
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      if (i === 0 && /^book\s*,/i.test(line)) continue;
-      const m = line.match(/^"?([^",]+)"?\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*"?(.+?)"?\s*$/);
-      if (!m) {
-        skippedLines++;
+      if (i === 0 && /^(book|reference)\s*,/i.test(line)) continue;
+      // Support "book,chapter,verse,text"
+      const m4 = line.match(/^"?([^",]+)"?\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*"?(.+?)"?\s*$/);
+      if (m4) {
+        pushVerse(m4[1], m4[2], m4[3], m4[4].replace(/""/g, '"'));
         continue;
       }
-      pushVerse(m[1], m[2], m[3], m[4].replace(/""/g, '"'));
+      // Support "reference,text" (e.g., "GEN 1:1,In the beginning...")
+      const m2 = line.match(/^"?([^",]+)"?\s*,\s*"?(.+?)"?\s*$/);
+      if (m2) {
+        const parsedRef = parseBibleReference(m2[1]);
+        if (parsedRef) {
+          pushVerse(parsedRef.book, parsedRef.chapter, parsedRef.verseSpec.split('-')[0], m2[2].replace(/""/g, '"'));
+          continue;
+        }
+      }
+      skippedLines++;
     }
   } else {
     const lines = sourceText.split(/\r?\n/).filter((l) => l.trim());
     for (const line of lines) {
-      const m = line.match(/^((?:[1-3]\s+)?[A-Za-z][A-Za-z\s.]+?)\s+(\d+):(\d+)\s+(.+)$/);
+      // Support both "GEN 1:1 | Text..." and "Genesis 1:1 Text..."
+      const m = line.match(/^((?:[1-3]\s+)?[A-Za-z][A-Za-z0-9\s.]*?)\s+(\d+):(\d+)\s*(?:\|\s*)?(.+)$/);
       if (!m) {
         skippedLines++;
         continue;
@@ -979,7 +1004,9 @@ export async function importCustomTranslation(payload: ImportBiblePayload): Prom
   }
 
   if (parsedVerses.length === 0) {
-    throw new Error('No valid Bible verses found in the uploaded file. Check formatting and try again.');
+    throw new Error(
+      'No valid Bible verses found. Ensure book names/abbreviations (e.g. Genesis/GEN, Joshua/JOS, Psalms/PSA, John/JHN, Philippians/PHP, 1 Corinthians/1CO, Revelation/REV), chapters, and verses are valid.'
+    );
   }
 
   const dedupMap = new Map<string, BibleVerse>();
