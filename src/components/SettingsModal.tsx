@@ -414,6 +414,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
             </div>
           </form>
+
+          <div className="flex items-center justify-between border-t border-charcoal-750/70 pt-3 text-[11px] text-slate-500">
+            <span>ChurchFlow AI v2.0</span>
+            <span>
+              Created by <strong className="font-mono tracking-wider text-indigo-300">JOJO TEAMS</strong>
+            </span>
+          </div>
         </div>
       </div>
     </div>

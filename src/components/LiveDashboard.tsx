@@ -1090,7 +1090,7 @@ export const LiveDashboard: React.FC = () => {
       {/* Main 3-Panel Broadcast Studio */}
       <div className="grid flex-1 grid-cols-1 gap-0 lg:grid-cols-12 min-h-0">
         {/* ==================== LEFT PANEL: AUDIO & BIBLE CONTROLS ==================== */}
-        <aside className="flex flex-col gap-4 border-b border-charcoal-750 bg-charcoal-900/80 p-4 lg:col-span-3 lg:border-b-0 lg:border-r lg:max-h-[calc(100vh-3.35rem)] lg:overflow-y-auto">
+        <aside className="flex flex-col gap-4 border-b border-charcoal-750 bg-charcoal-900/80 p-4 lg:col-span-3 lg:border-b-0 lg:border-r lg:max-h-[calc(100vh-5.5rem)] lg:overflow-y-auto">
           {/* Audio Input & AI Listening Controls */}
           <section className="rounded-xl border border-charcoal-750 bg-charcoal-850 p-3.5 space-y-3">
             <div className="flex items-center justify-between">
@@ -1451,7 +1451,7 @@ export const LiveDashboard: React.FC = () => {
         </aside>
 
         {/* ==================== CENTRE PANEL: LIVE TRANSCRIPT & AI SCRIPTURE QUEUE ==================== */}
-        <main className="flex flex-col gap-4 bg-obsidian p-4 lg:col-span-5 lg:max-h-[calc(100vh-3.35rem)] lg:overflow-y-auto">
+        <main className="flex flex-col gap-4 bg-obsidian p-4 lg:col-span-5 lg:max-h-[calc(100vh-5.5rem)] lg:overflow-y-auto">
           {/* Live Transcript Panel */}
           <section className="shrink-0 rounded-xl border border-charcoal-750 bg-charcoal-900 overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-charcoal-750 px-4 py-2.5">
@@ -1832,7 +1832,7 @@ export const LiveDashboard: React.FC = () => {
         </main>
 
         {/* ==================== RIGHT PANEL: PREVIEW & PRESENTATION CONTROLS ==================== */}
-        <aside className="flex flex-col gap-4 border-t border-charcoal-750 bg-charcoal-900/80 p-4 lg:col-span-4 lg:border-l lg:border-t-0 lg:max-h-[calc(100vh-3.35rem)] lg:overflow-y-auto">
+        <aside className="flex flex-col gap-4 border-t border-charcoal-750 bg-charcoal-900/80 p-4 lg:col-span-4 lg:border-l lg:border-t-0 lg:max-h-[calc(100vh-5.5rem)] lg:overflow-y-auto">
           {/* LIVE PROGRAM OUTPUT MONITOR */}
           <section className="space-y-2">
             <div className="flex items-center justify-between">
@@ -2067,6 +2067,19 @@ export const LiveDashboard: React.FC = () => {
           )}
         </aside>
       </div>
+
+      {/* Subtle operator-only creator credit footer (kept off the live projector output) */}
+      <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-charcoal-750/70 bg-charcoal-950/90 px-4 py-1.5 text-[10.5px] text-slate-500">
+        <span className="font-mono tracking-wider uppercase text-slate-500/80">
+          ChurchFlow AI · Live Scripture Engine
+        </span>
+        <span className="inline-flex items-center gap-1.5 tracking-wide text-slate-400">
+          <span className="text-slate-500">by</span>
+          <span className="rounded border border-indigo-400/25 bg-indigo-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold tracking-[0.14em] text-indigo-300">
+            JOJO TEAMS
+          </span>
+        </span>
+      </footer>
 
       {/* Modals */}
       <ThemeEditorModal

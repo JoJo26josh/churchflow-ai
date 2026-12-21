@@ -1,6 +1,6 @@
 # ChurchFlow AI (`churchflow-ai`)
 
-**Real-Time AI Bible Detection & 16:9 Scripture Presentation Engine** — login-free, single-operator, offline-capable web & installable PWA with optional native Electron desktop packaging (Windows `.exe`, macOS `.dmg`, Linux `.AppImage`/`.deb`).
+**Real-Time AI Bible Detection & 16:9 Scripture Presentation Engine — by JOJO TEAMS** — login-free, single-operator, offline-capable web & installable PWA with optional native Electron desktop packaging (Windows `.exe`, macOS `.dmg`, Linux `.AppImage`/`.deb`).
 
 ---
 
