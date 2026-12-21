@@ -12,14 +12,18 @@ import type { TranscriptHighlight } from '../types/app';
 // 2) Optional protected server/Electron LLM analysis when operator configures an API key.
 // Every suggested scripture is strictly fetched & verified against the local Bible DB.
 
-const STOP_WORDS = new Set([
+  const STOP_WORDS = new Set([
   'the', 'and', 'for', 'that', 'with', 'this', 'from', 'have', 'were', 'was', 'are',
   'not', 'but', 'your', 'you', 'his', 'her', 'they', 'their', 'them', 'when', 'what',
   'which', 'into', 'also', 'there', 'then', 'about', 'would', 'could', 'should',
   'just', 'like', 'know', 'said', 'says', 'saying', 'want', 'going', 'today', 'church',
   'brother', 'sister', 'brothers', 'sisters', 'let', 'us', 'our', 'who', 'will', 'all',
   'been', 'had', 'has', 'did', 'does', 'very', 'some', 'more', 'than', 'only', 'because',
-  'came', 'come', 'came', 'goes', 'went', 'made', 'make', 'thing', 'things', 'time',
+  'came', 'come', 'goes', 'went', 'made', 'make', 'thing', 'things', 'time',
+  'turn', 'open', 'read', 'bible', 'bibles', 'chapter', 'verse', 'verses', 'book',
+  'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten',
+  'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen',
+  'nineteen', 'twenty', 'thirty', 'forty', 'fifty', 'hundred', 'first', 'second', 'third',
 ]);
 
 function tokenize(text: string): string[] {
@@ -213,11 +217,11 @@ export async function analyzeTranscriptUtterance(params: {
     const scoredVerses: Array<{ verse: BibleVerse; quoteScore: number; cosine: number }> = [];
     if (qWeightSum > 0) {
       for (const [idx, acc] of hitAccum.entries()) {
-        if (acc.hits < 2) continue;
+        if (acc.hits < 3) continue;
         const vtCount = tokenCounts[idx] || 4;
         const quoteScore = uniqQuery.length >= 4 ? acc.hits / Math.max(4, Math.min(uniqQuery.length, vtCount)) : 0;
         const cosine = acc.weight / Math.sqrt(qWeightSum * Math.max(1, vtCount * 8));
-        if (quoteScore >= 0.5 || cosine >= 0.36) {
+        if (quoteScore >= 0.55 || cosine >= 0.42) {
           scoredVerses.push({ verse: verses[idx], quoteScore, cosine });
         }
       }
