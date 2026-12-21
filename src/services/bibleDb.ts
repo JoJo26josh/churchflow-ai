@@ -28,6 +28,8 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   activeThemeId: 'theme-dark-worship',
   operatorMode: 'assisted',
   autoDisplayThreshold: 92,
+  autoReturnEnabled: true,
+  autoReturnSeconds: 10,
   speechProvider: 'web-speech',
   selectedDeviceId: 'default',
   echoCancellation: false,
@@ -40,17 +42,87 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   navVerse: 1,
 };
 
+// Built-in public-domain Bibles bundled under public/bibles/{file}.
+// KJV loads eagerly on boot; ASV and WEB lazy-load on first selection/compare (~150ms, cached offline by SW).
+export const BUILTIN_PUBLIC_DOMAIN_BIBLES: Array<{
+  code: string;
+  name: string;
+  file: string;
+  description: string;
+  verseCount: number;
+}> = [
+  {
+    code: 'KJV',
+    name: 'King James Version (1769)',
+    file: './bibles/kjv.json',
+    description:
+      'Complete 66-book public-domain 1769 Oxford Standard KJV Bible (1,189 chapters, 31,102 verses). Cached offline automatically.',
+    verseCount: 31102,
+  },
+  {
+    code: 'ASV',
+    name: 'American Standard Version (1901)',
+    file: './bibles/asv.json',
+    description:
+      'Complete 66-book public-domain 1901 American Standard Version (1,189 chapters, 31,086 verses). Loads on demand & caches offline.',
+    verseCount: 31086,
+  },
+  {
+    code: 'WEB',
+    name: 'World English Bible (WEB)',
+    file: './bibles/web.json',
+    description:
+      'Complete 66-book public-domain modern-English World English Bible (1,189 chapters, 31,098 verses). Loads on demand & caches offline.',
+    verseCount: 31098,
+  },
+];
+
+const BUILTIN_CODE_MAP = new Map(BUILTIN_PUBLIC_DOMAIN_BIBLES.map((b) => [b.code, b]));
+
+// Copyrighted translations are NEVER scraped or bundled without permission.
+// Displayed transparently so operators know how to integrate authorized copies/APIs.
+export const AUTHORIZED_LICENSED_CATALOG: Array<{
+  code: string;
+  name: string;
+  publisher: string;
+  integrationNote: string;
+}> = [
+  {
+    code: 'NKJV',
+    name: 'New King James Version',
+    publisher: 'Thomas Nelson / HarperCollins',
+    integrationNote: 'Copyrighted — import your authorized TXT/CSV/JSON Bible license copy locally.',
+  },
+  {
+    code: 'ESV',
+    name: 'English Standard Version',
+    publisher: 'Crossway',
+    integrationNote: 'Copyrighted — import an authorized copy or integrate Crossway api.esv.org with your own API key.',
+  },
+  {
+    code: 'NIV',
+    name: 'New International Version',
+    publisher: 'Biblica / Zondervan',
+    integrationNote: 'Copyrighted — import your authorized licensed file locally (never scraped).',
+  },
+  {
+    code: 'AMP',
+    name: 'Amplified Bible',
+    publisher: 'Lockman Foundation',
+    integrationNote: 'Copyrighted — import your authorized licensed file locally (never scraped).',
+  },
+];
+
 const BOOK_ORDER = new Map(BIBLE_BOOKS.map((b, idx) => [b.name.toLowerCase(), idx]));
 
-// Compact shape stored in public/bibles/kjv.json
 interface CompactBibleJson {
   code: string;
   name: string;
   license?: string;
   verseCount: number;
   books: Array<{
-    n: string; // canonical book name
-    c: string[][]; // chapters -> verses (0-indexed)
+    n: string;
+    c: string[][];
   }>;
 }
 
@@ -60,45 +132,38 @@ interface StructuredTranslationIndex {
   bookMap: Map<string, { name: string; chapters: string[][] }>;
   totalChapters: number;
   totalVerses: number;
-  flatVerses: BibleVerse[] | null; // lazily materialized only when needed
+  flatVerses: BibleVerse[] | null;
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;
-const fullKjvState: {
-  loaded: boolean;
-  loadingPromise: Promise<void> | null;
-  index: StructuredTranslationIndex | null;
-  status: BibleDbStatus;
-} = {
-  loaded: false,
-  loadingPromise: null,
-  index: null,
-  status: {
-    readiness: 'initializing',
-    translationCode: 'KJV',
-    bookCount: 0,
-    chapterCount: 0,
-    verseCount: 0,
-    source: 'none',
-  },
+const builtinIndices = new Map<string, StructuredTranslationIndex>();
+const builtinPromises = new Map<string, Promise<StructuredTranslationIndex | null>>();
+const customVerseCache = new Map<string, BibleVerse[]>();
+const overridesCache = new Map<string, string>();
+
+let currentStatus: BibleDbStatus = {
+  readiness: 'initializing',
+  translationCode: 'KJV',
+  bookCount: 0,
+  chapterCount: 0,
+  verseCount: 0,
+  source: 'none',
 };
 
 const statusListeners = new Set<(s: BibleDbStatus) => void>();
-const customVerseCache = new Map<string, BibleVerse[]>();
-const overridesCache = new Map<string, string>(); // key = `${translation}::${book}::${chapter}::${verse}`
 
 function emitStatus(next: BibleDbStatus) {
-  fullKjvState.status = next;
+  currentStatus = next;
   statusListeners.forEach((cb) => cb(next));
 }
 
 export function getDbStatus(): BibleDbStatus {
-  return fullKjvState.status;
+  return currentStatus;
 }
 
 export function subscribeDbStatus(cb: (s: BibleDbStatus) => void): () => void {
   statusListeners.add(cb);
-  cb(fullKjvState.status);
+  cb(currentStatus);
   return () => statusListeners.delete(cb);
 }
 
@@ -232,46 +297,54 @@ function buildStarterFallbackIndex(): StructuredTranslationIndex {
   };
 }
 
-export async function loadFullKjvBible(forceRetry = false): Promise<BibleDbStatus> {
-  if (fullKjvState.loaded && fullKjvState.index?.totalVerses && fullKjvState.index.totalVerses > 30000 && !forceRetry) {
-    return fullKjvState.status;
-  }
-  if (fullKjvState.loadingPromise && !forceRetry) {
-    await fullKjvState.loadingPromise;
-    return fullKjvState.status;
-  }
+async function ensureBuiltinLoaded(code: string, forceRetry = false): Promise<StructuredTranslationIndex | null> {
+  const upper = code.toUpperCase();
+  const meta = BUILTIN_CODE_MAP.get(upper);
+  if (!meta) return null;
 
-  const work = (async () => {
+  const existing = builtinIndices.get(upper);
+  if (existing && existing.totalVerses > 30000 && !forceRetry) {
     emitStatus({
-      readiness: 'loading-full',
-      translationCode: 'KJV',
-      bookCount: 0,
-      chapterCount: 0,
-      verseCount: 0,
-      source: 'none',
+      readiness: 'ready',
+      translationCode: upper,
+      bookCount: existing.books.length,
+      chapterCount: existing.totalChapters,
+      verseCount: existing.totalVerses,
+      source: 'full-json',
     });
+    return existing;
+  }
 
+  const pending = builtinPromises.get(upper);
+  if (pending && !forceRetry) return pending;
+
+  const promise = (async (): Promise<StructuredTranslationIndex | null> => {
+    if (upper === 'KJV' || currentStatus.readiness !== 'ready') {
+      emitStatus({
+        readiness: 'loading-full',
+        translationCode: upper,
+        bookCount: 0,
+        chapterCount: 0,
+        verseCount: 0,
+        source: 'none',
+      });
+    }
     try {
-      const resp = await fetch('./bibles/kjv.json', { cache: forceRetry ? 'reload' : 'default' });
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status} while loading public/bibles/kjv.json`);
-      }
+      const resp = await fetch(meta.file, { cache: forceRetry ? 'reload' : 'default' });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status} while loading ${meta.file}`);
       const data = (await resp.json()) as CompactBibleJson;
       if (!data?.books || data.books.length < 60) {
-        throw new Error('KJV dataset appears incomplete or corrupted.');
+        throw new Error(`${upper} dataset appears incomplete or corrupted.`);
       }
       const index = buildIndexFromCompact(data);
-      fullKjvState.index = index;
-      fullKjvState.loaded = true;
+      builtinIndices.set(upper, index);
 
-      // Update KJV translation metadata cleanly in IndexedDB (without bulk-putting 31k rows!)
       const db = await openDb();
       const tx = db.transaction(STORES.TRANSLATIONS, 'readwrite');
       tx.objectStore(STORES.TRANSLATIONS).put({
-        code: 'KJV',
-        name: 'King James Version (1769)',
-        description:
-          'Complete 66-book public-domain 1769 Oxford Standard KJV Bible (1,189 chapters, 31,102 verses). Cached offline automatically.',
+        code: upper,
+        name: meta.name,
+        description: meta.description,
         isBuiltin: true,
         verseCount: index.totalVerses,
         createdAt: new Date().toISOString(),
@@ -280,53 +353,76 @@ export async function loadFullKjvBible(forceRetry = false): Promise<BibleDbStatu
 
       emitStatus({
         readiness: 'ready',
-        translationCode: 'KJV',
+        translationCode: upper,
         bookCount: index.books.length,
         chapterCount: index.totalChapters,
         verseCount: index.totalVerses,
         source: 'full-json',
       });
+      return index;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to fetch local KJV Bible file.';
-      // Fall back honestly to the bundled starter corpus (NEVER claim it is full 31,102 verses!)
-      const fallback = buildStarterFallbackIndex();
-      fullKjvState.index = fallback;
-      fullKjvState.loaded = true;
+      const msg = err instanceof Error ? err.message : `Unable to load ${upper} Bible file.`;
+      if (upper === 'KJV') {
+        const fallback = buildStarterFallbackIndex();
+        builtinIndices.set('KJV', fallback);
+        emitStatus({
+          readiness: 'starter-only',
+          translationCode: 'KJV',
+          bookCount: fallback.books.length,
+          chapterCount: fallback.totalChapters,
+          verseCount: fallback.totalVerses,
+          error: `Full KJV file unavailable (${msg}). Using starter corpus (${fallback.totalVerses} verses). Click Retry to reload.`,
+          source: 'starter-fallback',
+        });
+        return fallback;
+      }
       emitStatus({
-        readiness: 'starter-only',
-        translationCode: 'KJV',
-        bookCount: fallback.books.length,
-        chapterCount: fallback.totalChapters,
-        verseCount: fallback.totalVerses,
-        error: `Full KJV file unavailable (${msg}). Using bundled starter corpus (${fallback.totalVerses} verses). Click Retry to reload.`,
-        source: 'starter-fallback',
+        ...currentStatus,
+        error: `Unable to load ${upper}: ${msg}`,
       });
+      return null;
     } finally {
-      fullKjvState.loadingPromise = null;
+      builtinPromises.delete(upper);
     }
   })();
 
-  fullKjvState.loadingPromise = work;
-  await work;
-  return fullKjvState.status;
+  builtinPromises.set(upper, promise);
+  return promise;
+}
+
+export async function loadFullKjvBible(forceRetry = false): Promise<BibleDbStatus> {
+  await ensureBuiltinLoaded('KJV', forceRetry);
+  return currentStatus;
+}
+
+export async function ensureTranslationReady(code: string, forceRetry = false): Promise<boolean> {
+  const upper = code.toUpperCase();
+  if (BUILTIN_CODE_MAP.has(upper)) {
+    const idx = await ensureBuiltinLoaded(upper, forceRetry);
+    return Boolean(idx);
+  }
+  const vs = await getVersesForTranslation(upper);
+  return vs.length > 0;
 }
 
 export async function initBibleDb(): Promise<void> {
   const db = await openDb();
 
-  // Seed built-in themes & prefs + load any user verse overrides
   const tx = db.transaction([STORES.TRANSLATIONS, STORES.OVERRIDES, STORES.THEMES, STORES.PREFS], 'readwrite');
   const transStore = tx.objectStore(STORES.TRANSLATIONS);
-  const existingKjv = (await idbReq(transStore.get('KJV'))) as BibleTranslation | undefined;
-  if (!existingKjv) {
-    transStore.put({
-      code: 'KJV',
-      name: 'King James Version (1769)',
-      description: 'Complete 66-book public-domain 1769 Oxford Standard KJV Bible.',
-      isBuiltin: true,
-      verseCount: 31102,
-      createdAt: new Date().toISOString(),
-    } satisfies BibleTranslation);
+  // Register all 3 legal public-domain Bibles (KJV, ASV, WEB) cleanly
+  for (const b of BUILTIN_PUBLIC_DOMAIN_BIBLES) {
+    const existing = (await idbReq(transStore.get(b.code))) as BibleTranslation | undefined;
+    if (!existing) {
+      transStore.put({
+        code: b.code,
+        name: b.name,
+        description: b.description,
+        isBuiltin: true,
+        verseCount: b.verseCount,
+        createdAt: new Date().toISOString(),
+      } satisfies BibleTranslation);
+    }
   }
 
   const ovRows = (await idbReq(tx.objectStore(STORES.OVERRIDES).getAll())) as Array<{ id: string; text: string }>;
@@ -346,36 +442,58 @@ export async function initBibleDb(): Promise<void> {
   }
   await txDone(tx);
 
-  // Load full 31,102-verse public-domain KJV dataset cleanly
-  await loadFullKjvBible(false);
+  // Eagerly load KJV (and also warm the user's saved default if it's ASV/WEB)
+  const prefs = await getPreferences();
+  await ensureBuiltinLoaded('KJV', false);
+  if (prefs.defaultTranslation !== 'KJV' && BUILTIN_CODE_MAP.has(prefs.defaultTranslation.toUpperCase())) {
+    await ensureBuiltinLoaded(prefs.defaultTranslation, false);
+  }
 }
 
+let prefsCache: AppPreferences | null = null;
+let prefsWriteQueue: Promise<AppPreferences> = Promise.resolve(DEFAULT_PREFERENCES);
+
 export async function getPreferences(): Promise<AppPreferences> {
+  if (prefsCache) return { ...prefsCache };
   const db = await openDb();
   const tx = db.transaction(STORES.PREFS, 'readonly');
   const row = await idbReq(tx.objectStore(STORES.PREFS).get('app'));
-  return { ...DEFAULT_PREFERENCES, ...(row?.value || {}) };
+  const resolved: AppPreferences = { ...DEFAULT_PREFERENCES, ...(row?.value || {}) };
+  prefsCache = resolved;
+  return { ...resolved };
 }
 
-export async function savePreferences(prefs: Partial<AppPreferences>): Promise<AppPreferences> {
-  const current = await getPreferences();
-  const merged: AppPreferences = { ...current, ...prefs };
-  const db = await openDb();
-  const tx = db.transaction(STORES.PREFS, 'readwrite');
-  tx.objectStore(STORES.PREFS).put({ key: 'app', value: merged });
-  await txDone(tx);
-  return merged;
+export function savePreferences(prefs: Partial<AppPreferences>): Promise<AppPreferences> {
+  const run = prefsWriteQueue.catch(() => DEFAULT_PREFERENCES).then(async () => {
+    const current = await getPreferences();
+    const merged: AppPreferences = { ...current, ...prefs };
+    prefsCache = merged;
+    const db = await openDb();
+    const tx = db.transaction(STORES.PREFS, 'readwrite');
+    tx.objectStore(STORES.PREFS).put({ key: 'app', value: merged });
+    await txDone(tx);
+    return { ...merged };
+  });
+  prefsWriteQueue = run;
+  return run;
 }
 
 export async function listTranslations(): Promise<BibleTranslation[]> {
   const db = await openDb();
   const tx = db.transaction(STORES.TRANSLATIONS, 'readonly');
   const rows = (await idbReq(tx.objectStore(STORES.TRANSLATIONS).getAll())) as BibleTranslation[];
-  return rows.sort((a, b) => (a.isBuiltin === b.isBuiltin ? a.code.localeCompare(b.code) : a.isBuiltin ? -1 : 1));
+  const builtinOrder = new Map(BUILTIN_PUBLIC_DOMAIN_BIBLES.map((b, i) => [b.code, i]));
+  return rows.sort((a, b) => {
+    if (a.isBuiltin !== b.isBuiltin) return a.isBuiltin ? -1 : 1;
+    if (a.isBuiltin && b.isBuiltin) {
+      return (builtinOrder.get(a.code) ?? 99) - (builtinOrder.get(b.code) ?? 99);
+    }
+    return a.code.localeCompare(b.code);
+  });
 }
 
-function materializeKjvFlat(): BibleVerse[] {
-  const idx = fullKjvState.index;
+function materializeBuiltinFlat(code: string): BibleVerse[] {
+  const idx = builtinIndices.get(code.toUpperCase());
   if (!idx) return [];
   if (idx.flatVerses) return idx.flatVerses;
 
@@ -388,10 +506,10 @@ function materializeKjvFlat(): BibleVerse[] {
       for (let vi = 0; vi < ch.length; vi++) {
         const rawText = ch[vi];
         if (!rawText) continue;
-        const text = applyOverride('KJV', entry.name, ci + 1, vi + 1, rawText);
+        const text = applyOverride(idx.code, entry.name, ci + 1, vi + 1, rawText);
         list.push({
-          id: makeVerseId('KJV', entry.name, ci + 1, vi + 1),
-          translation: 'KJV',
+          id: makeVerseId(idx.code, entry.name, ci + 1, vi + 1),
+          translation: idx.code,
           book: entry.name,
           chapter: ci + 1,
           verse: vi + 1,
@@ -406,9 +524,9 @@ function materializeKjvFlat(): BibleVerse[] {
 
 export async function getVersesForTranslation(translationCode: string): Promise<BibleVerse[]> {
   const code = translationCode.toUpperCase();
-  if (code === 'KJV') {
-    if (!fullKjvState.loaded) await loadFullKjvBible(false);
-    return materializeKjvFlat();
+  if (BUILTIN_CODE_MAP.has(code)) {
+    await ensureBuiltinLoaded(code, false);
+    return materializeBuiltinFlat(code);
   }
   const cached = customVerseCache.get(code);
   if (cached) return cached;
@@ -432,9 +550,9 @@ export async function getAvailableBooks(
   translationCode: string
 ): Promise<Array<{ name: string; chapterCount: number }>> {
   const code = translationCode.toUpperCase();
-  if (code === 'KJV') {
-    if (!fullKjvState.loaded) await loadFullKjvBible(false);
-    return fullKjvState.index?.books || [];
+  if (BUILTIN_CODE_MAP.has(code)) {
+    const idx = await ensureBuiltinLoaded(code, false);
+    return idx?.books || [];
   }
   const all = await getVersesForTranslation(code);
   const map = new Map<string, Set<number>>();
@@ -453,9 +571,9 @@ export async function getAvailableBooks(
 
 export async function getChaptersForBook(translationCode: string, book: string): Promise<number[]> {
   const code = translationCode.toUpperCase();
-  if (code === 'KJV') {
-    if (!fullKjvState.loaded) await loadFullKjvBible(false);
-    const b = fullKjvState.index?.bookMap.get(book.toLowerCase());
+  if (BUILTIN_CODE_MAP.has(code)) {
+    const idx = await ensureBuiltinLoaded(code, false);
+    const b = idx?.bookMap.get(book.toLowerCase());
     if (!b) return [];
     const out: number[] = [];
     for (let i = 0; i < b.chapters.length; i++) {
@@ -478,9 +596,9 @@ export async function getChapterVerses(
   chapter: number
 ): Promise<BibleVerse[]> {
   const code = translationCode.toUpperCase();
-  if (code === 'KJV') {
-    if (!fullKjvState.loaded) await loadFullKjvBible(false);
-    const b = fullKjvState.index?.bookMap.get(book.toLowerCase());
+  if (BUILTIN_CODE_MAP.has(code)) {
+    const idx = await ensureBuiltinLoaded(code, false);
+    const b = idx?.bookMap.get(book.toLowerCase());
     const ch = b?.chapters[chapter - 1];
     if (!b || !ch) return [];
     const out: BibleVerse[] = [];
@@ -488,12 +606,12 @@ export async function getChapterVerses(
       const raw = ch[i];
       if (!raw) continue;
       out.push({
-        id: makeVerseId('KJV', b.name, chapter, i + 1),
-        translation: 'KJV',
+        id: makeVerseId(code, b.name, chapter, i + 1),
+        translation: code,
         book: b.name,
         chapter,
         verse: i + 1,
-        text: applyOverride('KJV', b.name, chapter, i + 1, raw),
+        text: applyOverride(code, b.name, chapter, i + 1, raw),
       });
     }
     return out;
@@ -545,10 +663,6 @@ export async function lookupScriptureGroup(
   };
 }
 
-/**
- * Reliable canonical navigation across verse, chapter, AND book boundaries.
- * Never invents verses; moves strictly between real records present in the DB.
- */
 export async function stepScripturePosition(
   translationCode: string,
   book: string,
@@ -572,17 +686,11 @@ export async function stepScripturePosition(
   if (direction === 'next-verse') {
     const chVerses = await getChapterVerses(code, currentBookName, chapter);
     const nextInChapter = chVerses.find((v) => v.verse > verseEnd);
-    if (nextInChapter) {
-      return lookupScriptureGroup(code, currentBookName, chapter, nextInChapter.verse);
-    }
-    // End of chapter -> move to first verse of NEXT chapter
+    if (nextInChapter) return lookupScriptureGroup(code, currentBookName, chapter, nextInChapter.verse);
     if (cIdx + 1 < chapters.length) {
       const nextChVerses = await getChapterVerses(code, currentBookName, chapters[cIdx + 1]);
-      if (nextChVerses[0]) {
-        return lookupScriptureGroup(code, currentBookName, chapters[cIdx + 1], nextChVerses[0].verse);
-      }
+      if (nextChVerses[0]) return lookupScriptureGroup(code, currentBookName, chapters[cIdx + 1], nextChVerses[0].verse);
     }
-    // End of book -> move to chapter 1 verse 1 of NEXT book
     if (bIdx + 1 < books.length) {
       const nb = books[bIdx + 1].name;
       const nbChs = await getChaptersForBook(code, nb);
@@ -601,14 +709,12 @@ export async function stepScripturePosition(
       const prevV = prevCandidates[prevCandidates.length - 1];
       return lookupScriptureGroup(code, currentBookName, chapter, prevV.verse);
     }
-    // Start of chapter -> move to FINAL verse of PREVIOUS chapter
     if (cIdx > 0) {
       const prevCh = chapters[cIdx - 1];
       const prevChVerses = await getChapterVerses(code, currentBookName, prevCh);
       const lastV = prevChVerses[prevChVerses.length - 1];
       if (lastV) return lookupScriptureGroup(code, currentBookName, prevCh, lastV.verse);
     }
-    // Start of book -> move to FINAL verse of FINAL chapter of PREVIOUS book
     if (bIdx > 0) {
       const pb = books[bIdx - 1].name;
       const pbChs = await getChaptersForBook(code, pb);
@@ -639,7 +745,6 @@ export async function stepScripturePosition(
     return null;
   }
 
-  // prev-chapter
   if (cIdx > 0) {
     const prevCh = chapters[cIdx - 1];
     const vs = await getChapterVerses(code, currentBookName, prevCh);
@@ -672,6 +777,15 @@ export async function compareTranslationsAt(
   return results;
 }
 
+export async function compareAcrossTranslations(
+  book: string,
+  chapter: number,
+  verseStart: number,
+  verseEnd?: number
+): Promise<ScriptureGroup[]> {
+  return compareTranslationsAt(book, chapter, verseStart, verseEnd);
+}
+
 export async function searchBibleVerses(
   translationCode: string,
   query: string,
@@ -681,14 +795,12 @@ export async function searchBibleVerses(
   const code = translationCode.toUpperCase();
   const q = query.trim();
 
-  // Direct reference match first (fast O(1) chapter lookup for KJV!)
   if (q) {
     const parsed = parseBibleReference(q);
     if (parsed) {
       const chVerses = await getChapterVerses(code, parsed.book, parsed.chapter);
       if (chVerses.length > 0) {
-        const hasExplicitVerse = /[:.]\s*\d+/.test(q);
-        if (!hasExplicitVerse) return chVerses.slice(0, limit);
+        if (!parsed.hasExplicitVerse) return chVerses.slice(0, limit);
         const range = parsed.verseSpec.split('-').map((n) => parseInt(n.trim(), 10));
         const vStart = Number.isFinite(range[0]) ? range[0] : 1;
         const vEnd = Number.isFinite(range[1]) ? range[1] : vStart;
@@ -698,11 +810,10 @@ export async function searchBibleVerses(
     }
   }
 
-  // Empty search -> return first chapter cleanly without materializing 31k rows
-  if (!q && code === 'KJV') {
-    if (!fullKjvState.loaded) await loadFullKjvBible(false);
+  if (!q && BUILTIN_CODE_MAP.has(code)) {
+    await ensureBuiltinLoaded(code, false);
     const targetBook = bookFilter || 'Genesis';
-    const vs = await getChapterVerses('KJV', targetBook, 1);
+    const vs = await getChapterVerses(code, targetBook, 1);
     return vs.slice(0, limit);
   }
 
@@ -747,20 +858,27 @@ export async function updateVerseText(
   tx.objectStore(STORES.OVERRIDES).put({ id, text: trimmed });
   overridesCache.set(id, trimmed);
 
-  if (code !== 'KJV') {
+  if (!BUILTIN_CODE_MAP.has(code)) {
     const rec: BibleVerse = { id, translation: code, book, chapter, verse, text: trimmed };
     tx.objectStore(STORES.VERSES).put(rec);
     customVerseCache.delete(code);
-  } else if (fullKjvState.index) {
-    fullKjvState.index.flatVerses = null;
+  } else {
+    const idx = builtinIndices.get(code);
+    if (idx) idx.flatVerses = null;
   }
   await txDone(tx);
   return { id, translation: code, book, chapter, verse, text: trimmed };
 }
 
+export async function updateSingleVerse(verse: BibleVerse): Promise<BibleVerse> {
+  return updateVerseText(verse.translation, verse.book, verse.chapter, verse.verse, verse.text);
+}
+
 export async function deleteCustomTranslation(code: string): Promise<void> {
   const upper = code.toUpperCase();
-  if (upper === 'KJV') throw new Error('Built-in KJV database cannot be deleted.');
+  if (BUILTIN_CODE_MAP.has(upper)) {
+    throw new Error(`Built-in public-domain ${upper} database cannot be deleted.`);
+  }
   const db = await openDb();
   const tx = db.transaction([STORES.TRANSLATIONS, STORES.VERSES], 'readwrite');
   tx.objectStore(STORES.TRANSLATIONS).delete(upper);
@@ -770,19 +888,6 @@ export async function deleteCustomTranslation(code: string): Promise<void> {
   for (const k of keys) vStore.delete(k);
   await txDone(tx);
   customVerseCache.delete(upper);
-}
-
-export async function compareAcrossTranslations(
-  book: string,
-  chapter: number,
-  verseStart: number,
-  verseEnd?: number
-): Promise<ScriptureGroup[]> {
-  return compareTranslationsAt(book, chapter, verseStart, verseEnd);
-}
-
-export async function updateSingleVerse(verse: BibleVerse): Promise<BibleVerse> {
-  return updateVerseText(verse.translation, verse.book, verse.chapter, verse.verse, verse.text);
 }
 
 export interface ImportBiblePayload {
@@ -803,10 +908,10 @@ export async function importCustomTranslation(payload: ImportBiblePayload): Prom
   const sourceText = payload.content ?? payload.rawText ?? '';
   const code = payload.code.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
   if (code.length < 2 || code.length > 10) {
-    throw new Error('Translation code must be 2–10 letters/numbers (e.g. WEB, ASV, RV1909).');
+    throw new Error('Translation code must be 2–10 letters/numbers (e.g. NKJV, ESV, NIV, AMP).');
   }
-  if (code === 'KJV') {
-    throw new Error('Code KJV is reserved for the built-in public-domain KJV. Pick another code (e.g. KJV2).');
+  if (BUILTIN_CODE_MAP.has(code)) {
+    throw new Error(`Code ${code} is reserved for the built-in public-domain ${code}. Pick another code (e.g. ${code}2).`);
   }
   if (!payload.name.trim()) throw new Error('Translation full name is required.');
 

@@ -94,6 +94,7 @@ export interface ParsedReference {
   chapter: number;
   verseSpec: string;
   reference: string;
+  hasExplicitVerse: boolean;
 }
 
 const normalizedLookup = new Map<string, BibleBookMeta>();
@@ -107,36 +108,175 @@ for (const meta of BIBLE_BOOKS) {
   }
 }
 
+function normalizeBookInput(rawBook: string): BibleBookMeta | null {
+  let clean = rawBook.toLowerCase().replace(/\./g, '').replace(/\s+/g, ' ').trim();
+  // Map roman/word leading ordinals
+  clean = clean
+    .replace(/^first\s+/, '1 ')
+    .replace(/^second\s+/, '2 ')
+    .replace(/^third\s+/, '3 ')
+    .replace(/^iii\s+/, '3 ')
+    .replace(/^ii\s+/, '2 ')
+    .replace(/^i\s+/, '1 ');
+  return (
+    normalizedLookup.get(clean) ||
+    normalizedLookup.get(clean.replace(/\s+/g, '')) ||
+    null
+  );
+}
+
+/**
+ * Intelligent reference parser supporting:
+ * - Abbreviations & alternates: GN 13:1, Gen 13 1, PS 23, JN 3:16, 1 Cor 13, 1cor13:4
+ * - Spaces instead of colons: "Genesis 13 1", "John 3 16"
+ * - Missing punctuation & verse ranges: "1 Cor 13 4-7", "Rom 8:28-31"
+ * - Chapter-only: "Genesis 13", "PS 23", "1 Cor 13"
+ */
 export function parseBibleReference(raw: string): ParsedReference | null {
   const input = raw.trim().replace(/[–—]/g, '-');
   if (!input) return null;
 
-  // Match patterns like "1 Cor 13:4-7", "John 3:16", "Psalm 23:1-3", "Rom 8:28,31", "Jude 1:24"
-  const match = input.match(/^((?:[1-3]|I{1,3})\s+)?([A-Za-z][A-Za-z.\s]+?)\s+(\d+)(?:\s*[:.]\s*([0-9][0-9,\s-]*))?$/i);
-  if (!match) return null;
+  // Format A: "<Book> <Ch>[:.| ]<V1>[-<V2>]" (handles both "1cor13:4" and "Genesis 13 1" and "GN 13:1")
+  const m = input.match(
+    /^((?:[1-3]|I{1,3}|first|second|third)\s*)?([A-Za-z][A-Za-z.\s]*?)\s*(\d+)(?:\s*([:.\s])\s*(\d+)(?:\s*-\s*(\d+))?)?$/i
+  );
+  if (!m) return null;
 
-  const prefix = (match[1] || '').trim().replace(/\s+/g, ' ');
-  const romanMap: Record<string, string> = { i: '1', ii: '2', iii: '3' };
-  const normPrefix = romanMap[prefix.toLowerCase()] || prefix;
-  const bookPart = `${normPrefix ? `${normPrefix} ` : ''}${match[2]}`
-    .toLowerCase()
-    .replace(/\./g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-  const meta =
-    normalizedLookup.get(bookPart) ||
-    normalizedLookup.get(bookPart.replace(/\s+/g, ''));
+  const prefixRaw = (m[1] || '').trim();
+  const bookRaw = `${prefixRaw ? `${prefixRaw} ` : ''}${m[2]}`.trim();
+  const meta = normalizeBookInput(bookRaw);
   if (!meta) return null;
 
-  const chapter = Number(match[3]);
+  const chapter = Number(m[3]);
   if (!Number.isInteger(chapter) || chapter < 1 || chapter > meta.chapters) return null;
 
-  const verseSpec = (match[4] || '1').trim().replace(/\s*-\s*/g, '-').replace(/\s*,\s*/g, ', ');
+  const hasExplicitVerse = Boolean(m[5]);
+  if (hasExplicitVerse) {
+    const v1 = Number(m[5]);
+    const v2 = m[6] ? Number(m[6]) : v1;
+    if (!Number.isInteger(v1) || v1 < 1 || v1 > 176) return null;
+    const end = Number.isInteger(v2) && v2 >= v1 && v2 <= 176 ? v2 : v1;
+    const verseSpec = end === v1 ? `${v1}` : `${v1}-${end}`;
+    return {
+      book: meta.name,
+      chapter,
+      verseSpec,
+      reference: formatReference(meta.name, chapter, verseSpec),
+      hasExplicitVerse: true,
+    };
+  }
+
   return {
     book: meta.name,
     chapter,
-    verseSpec,
-    reference: formatReference(meta.name, chapter, verseSpec),
+    verseSpec: '1',
+    reference: `${meta.name} ${chapter}`,
+    hasExplicitVerse: false,
   };
+}
+
+export interface ReferenceSuggestion {
+  label: string;
+  book: string;
+  chapter: number;
+  verseStart: number;
+  verseEnd: number;
+  kind: 'exact' | 'chapter' | 'book';
+  subtitle: string;
+}
+
+/**
+ * Instant autocomplete suggestions while typing: "GN", "Gen", "Genesis 13",
+ * "GN 13:1", "PS 23", "JN 3:16", "1 Cor 13", etc.
+ */
+export function getReferenceSuggestions(rawQuery: string, limit = 8): ReferenceSuggestion[] {
+  const q = rawQuery.trim().replace(/[–—]/g, '-');
+  if (!q) return [];
+  const out: ReferenceSuggestion[] = [];
+  const seen = new Set<string>();
+  const push = (s: ReferenceSuggestion) => {
+    const key = `${s.book}|${s.chapter}|${s.verseStart}|${s.verseEnd}|${s.kind}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(s);
+  };
+
+  // 1) Exact / full reference match first
+  const parsed = parseBibleReference(q);
+  if (parsed) {
+    const range = parsed.verseSpec.split('-').map((n) => parseInt(n.trim(), 10));
+    const vStart = Number.isFinite(range[0]) ? range[0] : 1;
+    const vEnd = Number.isFinite(range[1]) ? range[1] : vStart;
+    if (parsed.hasExplicitVerse) {
+      push({
+        label: parsed.reference,
+        book: parsed.book,
+        chapter: parsed.chapter,
+        verseStart: vStart,
+        verseEnd: vEnd,
+        kind: 'exact',
+        subtitle: `Jump directly to ${parsed.book} ${parsed.chapter}:${parsed.verseSpec}`,
+      });
+    } else {
+      push({
+        label: `${parsed.book} ${parsed.chapter}`,
+        book: parsed.book,
+        chapter: parsed.chapter,
+        verseStart: 1,
+        verseEnd: 1,
+        kind: 'chapter',
+        subtitle: `Open Chapter ${parsed.chapter} of ${parsed.book}`,
+      });
+      // Quick preview suggestions for verses 1-3 of that chapter
+      for (const v of [1, 2, 3]) {
+        push({
+          label: `${parsed.book} ${parsed.chapter}:${v}`,
+          book: parsed.book,
+          chapter: parsed.chapter,
+          verseStart: v,
+          verseEnd: v,
+          kind: 'exact',
+          subtitle: `${parsed.book} Chapter ${parsed.chapter}, Verse ${v}`,
+        });
+      }
+    }
+  }
+
+  // 2) Matching Bible books by prefix / alias / compact form
+  const cleanQ = q.toLowerCase().replace(/\./g, '').replace(/\s+/g, ' ').trim();
+  const compactQ = cleanQ.replace(/\s+/g, '');
+  const bookOnly = cleanQ.replace(/\s*\d.*$/, '').trim();
+  const compactBookOnly = bookOnly.replace(/\s+/g, '');
+
+  if (bookOnly.length >= 1) {
+    const ranked: Array<{ meta: BibleBookMeta; score: number }> = [];
+    for (const meta of BIBLE_BOOKS) {
+      const nameL = meta.name.toLowerCase();
+      const nameCompact = nameL.replace(/\s+/g, '');
+      let score = 0;
+      if (nameL === bookOnly || meta.aliases.some((a) => a.toLowerCase() === bookOnly)) score = 100;
+      else if (nameCompact === compactBookOnly || meta.aliases.some((a) => a.replace(/\s+/g, '') === compactBookOnly)) score = 95;
+      else if (nameL.startsWith(bookOnly)) score = 80;
+      else if (meta.aliases.some((a) => a.startsWith(bookOnly) || a.replace(/\s+/g, '').startsWith(compactQ))) score = 75;
+      else if (nameCompact.startsWith(compactBookOnly)) score = 70;
+      else if (nameL.includes(bookOnly)) score = 40;
+      if (score > 0) ranked.push({ meta, score });
+    }
+    ranked.sort((a, b) => b.score - a.score || a.meta.name.localeCompare(b.meta.name));
+
+    for (const { meta } of ranked) {
+      if (out.length >= limit) break;
+      push({
+        label: meta.name,
+        book: meta.name,
+        chapter: 1,
+        verseStart: 1,
+        verseEnd: 1,
+        kind: 'book',
+        subtitle: `${meta.testament === 'OT' ? 'Old' : 'New'} Testament · ${meta.chapters} chapter${meta.chapters === 1 ? '' : 's'}`,
+      });
+    }
+  }
+
+  return out.slice(0, limit);
 }

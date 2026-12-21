@@ -35,6 +35,7 @@ import {
 import {
   DEFAULT_PREFERENCES,
   deleteCustomTheme,
+  ensureTranslationReady,
   getDbStatus,
   getPreferences,
   initBibleDb,
@@ -58,13 +59,19 @@ import {
   type AudioTelemetry,
 } from '../engines/audioInputEngine';
 import { SpeechRecognitionEngine, isWebSpeechSupported } from '../engines/speechRecognitionEngine';
-import { analyzeTranscriptUtterance } from '../engines/semanticSearchEngine';
+import { analyzeTranscriptUtterance, resetSermonContext } from '../engines/semanticSearchEngine';
+import { detectVoiceNavCommand } from '../engines/voiceCommandEngine';
 import {
   getDefaultLiveOutputState,
   openProjectorDisplay,
   publishLiveOutput,
 } from '../engines/presentationEngine';
-import { BIBLE_BOOKS } from '../lib/bibleData';
+import {
+  BIBLE_BOOKS,
+  getReferenceSuggestions,
+  parseBibleReference,
+  type ReferenceSuggestion,
+} from '../lib/bibleData';
 import type {
   AiProviderStatus,
   AppPreferences,
@@ -81,6 +88,7 @@ import type {
   ScriptureTheme,
   SpeechProviderId,
   TranscriptSegment,
+  VoiceNavCommand,
 } from '../types/app';
 import { SlideCanvas } from './SlideCanvas';
 import { ManualBibleNav } from './ManualBibleNav';
@@ -164,17 +172,26 @@ export const LiveDashboard: React.FC = () => {
   const [partialText, setPartialText] = useState('');
   const [manualUtterance, setManualUtterance] = useState('');
   const [queue, setQueue] = useState<QueueItem[]>([]);
+  const [activeTopics, setActiveTopics] = useState<string[]>([]);
+  const [pendingVoiceNav, setPendingVoiceNav] = useState<VoiceNavCommand | null>(null);
   const [processedSentencesRef] = useState(() => new Set<string>());
   const contextRef = useRef<string[]>([]);
+
+  // Intelligent Operating Mode Auto-Return (single non-conflicting timer)
+  const [modeCountdown, setModeCountdown] = useState<number | null>(null);
+  const autoReturnTimerRef = useRef<number | null>(null);
+  const isModalOpenRef = useRef(false);
 
   // Staged Preview & Live Output
   const [staged, setStaged] = useState<LiveOutputState['scripture']>(null);
   const [liveState, setLiveState] = useState<LiveOutputState>(() => getDefaultLiveOutputState());
 
-  // Manual Bible Search
+  // Manual Bible Search + Instant Reference Autocomplete
   const [searchQuery, setSearchQuery] = useState('');
   const [searchBook, setSearchBook] = useState('');
   const [searchResults, setSearchResults] = useState<BibleVerse[]>([]);
+  const [showSuggestions, setShowSuggestions] = useState(false);
+  const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(0);
 
   // Bible Database readiness & Desktop package availability
   const [dbStatus, setDbStatus] = useState<BibleDbStatus>(() => getDbStatus());
@@ -184,6 +201,16 @@ export const LiveDashboard: React.FC = () => {
   const [showThemes, setShowThemes] = useState(false);
   const [showTranslations, setShowTranslations] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  isModalOpenRef.current = showThemes || showTranslations || showSettings;
+
+  // Live instant autocomplete suggestions (zero network calls)
+  const searchSuggestions = useMemo<ReferenceSuggestion[]>(
+    () => (searchQuery.trim().length >= 2 ? getReferenceSuggestions(searchQuery, 8) : []),
+    [searchQuery]
+  );
+
+  // Track recent displayed positions for "go to the previous passage" voice nav
+  const navHistoryRef = useRef<Array<{ book: string; chapter: number; verseStart: number; verseEnd: number }>>([]);
 
   const isDesktop = Boolean(window.churchflowDesktop);
   const systemAudioSupported = isSystemAudioCaptureSupported();
@@ -265,7 +292,8 @@ export const LiveDashboard: React.FC = () => {
       setTranslations(tr);
       setThemes(th);
       setHistory(hi);
-      // Recover last selected scripture into Staged Preview after refresh
+      // Recover last selected scripture into Staged Preview after refresh (ensure lazy-loaded Bible ready first)
+      await ensureTranslationReady(p.defaultTranslation).catch(() => {});
       const initialGrp = await lookupScriptureGroup(
         p.defaultTranslation,
         p.navBook || 'Genesis',
@@ -308,27 +336,87 @@ export const LiveDashboard: React.FC = () => {
     return () => {
       mounted = false;
       unsubDb();
+      if (autoReturnTimerRef.current !== null) {
+        window.clearInterval(autoReturnTimerRef.current);
+        autoReturnTimerRef.current = null;
+      }
       window.removeEventListener('beforeinstallprompt', onBeforeInstall);
       sttEngineRef.current?.stop();
       audioEngineRef.current?.stop();
     };
   }, [refreshDevices, refreshAiStatus]);
 
-  // Fast manual Bible search
+  // Fast manual Bible search (debounced slightly so typing feels instant)
   useEffect(() => {
     if (!ready) return;
     let active = true;
-    searchBibleVerses(prefs.defaultTranslation, searchQuery, searchBook || undefined, 24).then((res) => {
-      if (active) setSearchResults(res);
-    });
+    const t = window.setTimeout(() => {
+      searchBibleVerses(prefs.defaultTranslation, searchQuery, searchBook || undefined, 24).then((res) => {
+        if (active) setSearchResults(res);
+      });
+    }, 60);
     return () => {
       active = false;
+      window.clearTimeout(t);
     };
   }, [ready, prefs.defaultTranslation, searchQuery, searchBook, translations]);
 
   const updatePrefs = useCallback(async (patch: Partial<AppPreferences>) => {
+    const optimistic: AppPreferences = { ...prefsRef.current, ...patch };
+    prefsRef.current = optimistic;
+    setPrefs(optimistic);
     const saved = await savePreferences(patch);
-    setPrefs(saved);
+    // Preserve latest synchronous in-memory mode if a newer update occurred while writing
+    setPrefs((cur) => ({ ...saved, operatorMode: prefsRef.current.operatorMode, navBook: cur.navBook, navChapter: cur.navChapter, navVerse: cur.navVerse }));
+  }, []);
+
+  // Single non-conflicting auto-return timer (Assisted -> Automatic after configured inactivity)
+  const clearAutoReturnTimer = useCallback(() => {
+    if (autoReturnTimerRef.current !== null) {
+      window.clearInterval(autoReturnTimerRef.current);
+      autoReturnTimerRef.current = null;
+    }
+    setModeCountdown(null);
+  }, []);
+
+  const triggerManualActivity = useCallback(() => {
+    // Cancel any existing countdown so only ONE timer ever runs
+    if (autoReturnTimerRef.current !== null) {
+      window.clearInterval(autoReturnTimerRef.current);
+      autoReturnTimerRef.current = null;
+    }
+    // Switch immediately into Assisted Mode without altering displayed scripture
+    if (prefsRef.current.operatorMode !== 'assisted') {
+      prefsRef.current = { ...prefsRef.current, operatorMode: 'assisted' };
+      setPrefs((prev) => ({ ...prev, operatorMode: 'assisted' }));
+      savePreferences({ operatorMode: 'assisted' }).catch(() => {});
+    }
+    // Start inactivity countdown back to Automatic Mode if enabled
+    const enabled = prefsRef.current.autoReturnEnabled !== false;
+    const delaySec = Math.max(5, Math.min(600, Math.round(prefsRef.current.autoReturnSeconds || 10)));
+    if (!enabled) {
+      setModeCountdown(null);
+      return;
+    }
+    let remaining = delaySec;
+    setModeCountdown(remaining);
+    autoReturnTimerRef.current = window.setInterval(() => {
+      // Never auto-switch modes while operator is actively editing/selecting inside a modal
+      if (isModalOpenRef.current) return;
+      remaining -= 1;
+      if (remaining <= 0) {
+        if (autoReturnTimerRef.current !== null) {
+          window.clearInterval(autoReturnTimerRef.current);
+          autoReturnTimerRef.current = null;
+        }
+        setModeCountdown(null);
+        prefsRef.current = { ...prefsRef.current, operatorMode: 'automatic' };
+        setPrefs((prev) => ({ ...prev, operatorMode: 'automatic' }));
+        savePreferences({ operatorMode: 'automatic' }).catch(() => {});
+      } else {
+        setModeCountdown(remaining);
+      }
+    }, 1000);
   }, []);
 
   const pushLiveScripture = useCallback(
@@ -336,6 +424,17 @@ export const LiveDashboard: React.FC = () => {
       scripture: LiveOutputState['scripture'],
       opts?: { blanked?: boolean; live?: boolean; themeOverride?: ScriptureTheme }
     ) => {
+      const prev = liveStateRef.current.scripture;
+      if (
+        scripture &&
+        prev &&
+        (prev.book !== scripture.book || prev.chapter !== scripture.chapter || prev.verseStart !== scripture.verseStart)
+      ) {
+        navHistoryRef.current = [
+          ...navHistoryRef.current.slice(-14),
+          { book: prev.book, chapter: prev.chapter, verseStart: prev.verseStart, verseEnd: prev.verseEnd },
+        ];
+      }
       const next: LiveOutputState = {
         scripture,
         theme: opts?.themeOverride || activeThemeRef.current,
@@ -358,14 +457,99 @@ export const LiveDashboard: React.FC = () => {
     []
   );
 
-  // Process a finalized spoken sentence through Reference Detection + Semantic Bible Search
+  // Separate Voice-Controlled Bible Navigation Executor (validates against real local Bible DB)
+  const executeVoiceNavCommand = useCallback(
+    async (cmd: VoiceNavCommand) => {
+      const code = prefsRef.current.defaultTranslation;
+      await ensureTranslationReady(code).catch(() => {});
+      const cur = liveStateRef.current.scripture || staged || {
+        translation: code,
+        book: prefsRef.current.navBook || 'Genesis',
+        chapter: prefsRef.current.navChapter || 13,
+        verseStart: prefsRef.current.navVerse || 1,
+        verseEnd: prefsRef.current.navVerse || 1,
+      };
+
+      let grp: ScriptureGroup | null = null;
+      if (cmd.action === 'goto-reference' && cmd.reference) {
+        grp = await lookupScriptureGroup(
+          code,
+          cmd.reference.book,
+          cmd.reference.chapter,
+          cmd.reference.verseStart,
+          cmd.reference.verseEnd
+        );
+      } else if (cmd.action === 'prev-passage') {
+        const last = navHistoryRef.current.pop();
+        if (last) {
+          grp = await lookupScriptureGroup(code, last.book, last.chapter, last.verseStart, last.verseEnd);
+        }
+      } else if (
+        cmd.action === 'next-verse' ||
+        cmd.action === 'prev-verse' ||
+        cmd.action === 'next-chapter' ||
+        cmd.action === 'prev-chapter'
+      ) {
+        grp = await stepScripturePosition(
+          code,
+          cur.book,
+          cur.chapter,
+          cur.verseStart,
+          cur.verseEnd,
+          cmd.action
+        );
+      }
+
+      if (!grp) {
+        notify(`Voice navigation could not resolve a valid verse for "${cmd.spokenText}".`, 'info');
+        setPendingVoiceNav(null);
+        return;
+      }
+
+      const scr = {
+        reference: grp.reference,
+        translation: grp.translation,
+        text: grp.text,
+        book: grp.book,
+        chapter: grp.chapter,
+        verseStart: grp.verseStart,
+        verseEnd: grp.verseEnd,
+      };
+      setStaged(scr);
+      updatePrefs({ navBook: grp.book, navChapter: grp.chapter, navVerse: grp.verseStart });
+      const item: QueueItem = {
+        id: `q-${grp.translation}-${grp.reference}`.toLowerCase().replace(/[^a-z0-9-]/g, '-'),
+        reference: grp.reference,
+        book: grp.book,
+        chapter: grp.chapter,
+        verseStart: grp.verseStart,
+        verseEnd: grp.verseEnd,
+        verseSpec: grp.verseSpec,
+        translation: grp.translation,
+        text: grp.text,
+        detectionType: 'exact_reference',
+        confidence: cmd.confidence,
+        reason: cmd.reason,
+        detectedAt: new Date().toISOString(),
+        sourceSentence: cmd.spokenText,
+        locked: false,
+      };
+      setQueue((prev) => (prev.some((q) => q.id === item.id) ? prev : [item, ...prev].slice(0, 40)));
+      await pushLiveScripture(scr);
+      setPendingVoiceNav(null);
+      setStatus('detected');
+      notify(`Voice nav: ${grp.reference}`, 'success');
+    },
+    [notify, pushLiveScripture, staged, updatePrefs]
+  );
+
+  // Process a finalized spoken sentence through (1) Voice Navigation pipeline, then (2) Reference + Semantic Detection
   const processUtterance = useCallback(
     async (rawText: string) => {
       const text = rawText.trim();
       if (!text) return;
       const normKey = text.toLowerCase();
       if (processedSentencesRef.has(normKey)) {
-        // Still allow re-processing if user manually triggers same line? Skip exact back-to-back dupes from STT
         if (contextRef.current[contextRef.current.length - 1]?.toLowerCase() === normKey) return;
       }
       processedSentencesRef.add(normKey);
@@ -373,6 +557,31 @@ export const LiveDashboard: React.FC = () => {
       const segId = `seg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
+      // Pipeline 1: Dedicated Voice-Controlled Bible Navigation (runs independently of semantic AI)
+      const voiceCmd = detectVoiceNavCommand(text);
+      if (voiceCmd) {
+        setSegments((prev) => [
+          ...prev.slice(-24),
+          {
+            id: segId,
+            text,
+            isFinal: true,
+            timestamp,
+            highlights: [{ start: 0, end: text.length, label: voiceCmd.reason, detectionType: 'exact_reference' }],
+          },
+        ]);
+        contextRef.current = [...contextRef.current.slice(-7), text];
+        if (prefsRef.current.operatorMode === 'automatic') {
+          await executeVoiceNavCommand(voiceCmd);
+        } else {
+          setPendingVoiceNav(voiceCmd);
+          setStatus('waiting');
+          notify(`Voice command ready for approval: "${text}"`, 'info');
+        }
+        return;
+      }
+
+      // Pipeline 2: Reference Detection + Context-Aware Semantic Bible Search
       setStatus('searching');
       const result = await analyzeTranscriptUtterance({
         sentence: text,
@@ -380,6 +589,8 @@ export const LiveDashboard: React.FC = () => {
         translationCode: prefsRef.current.defaultTranslation,
         enableExternalAi: Boolean(aiStatus?.hasOpenAiKey),
       });
+
+      if (result.activeTopics.length > 0) setActiveTopics(result.activeTopics);
 
       contextRef.current = [...contextRef.current.slice(-7), text];
       setSegments((prev) => [
@@ -433,7 +644,7 @@ export const LiveDashboard: React.FC = () => {
         setStatus('waiting');
       }
     },
-    [aiStatus?.hasOpenAiKey, isListening, notify, processedSentencesRef, pushLiveScripture]
+    [aiStatus?.hasOpenAiKey, executeVoiceNavCommand, isListening, notify, processedSentencesRef, pushLiveScripture]
   );
 
   // Start real-time audio + STT pipeline
@@ -538,6 +749,7 @@ export const LiveDashboard: React.FC = () => {
   };
 
   const handleAddVerseToQueue = async (v: BibleVerse, displayNow = false) => {
+    triggerManualActivity();
     const grp = await lookupScriptureGroup(v.translation, v.book, v.chapter, v.verse, v.verse);
     if (!grp) return;
     const item: QueueItem = {
@@ -579,6 +791,7 @@ export const LiveDashboard: React.FC = () => {
   };
 
   const handleStepVerse = async (delta: -1 | 1) => {
+    triggerManualActivity();
     const current = liveState.scripture || staged || {
       translation: prefs.defaultTranslation,
       book: prefs.navBook || 'Genesis',
@@ -617,6 +830,7 @@ export const LiveDashboard: React.FC = () => {
   };
 
   const handleQueueScriptureGroup = async (grp: ScriptureGroup, displayNow = false) => {
+    triggerManualActivity();
     const item: QueueItem = {
       id: `q-${grp.translation}-${grp.reference}`.toLowerCase().replace(/[^a-z0-9-]/g, '-'),
       reference: grp.reference,
@@ -652,8 +866,62 @@ export const LiveDashboard: React.FC = () => {
     }
   };
 
+  const handleSelectSearchSuggestion = async (sug: ReferenceSuggestion) => {
+    triggerManualActivity();
+    setShowSuggestions(false);
+    setSearchQuery(sug.label);
+    const code = prefsRef.current.defaultTranslation;
+    await ensureTranslationReady(code).catch(() => {});
+    const grp = await lookupScriptureGroup(code, sug.book, sug.chapter, sug.verseStart, sug.verseEnd);
+    if (!grp) {
+      notify(`${sug.label} is not available in ${code}.`, 'error');
+      return;
+    }
+    const scr = {
+      reference: grp.reference,
+      translation: grp.translation,
+      text: grp.text,
+      book: grp.book,
+      chapter: grp.chapter,
+      verseStart: grp.verseStart,
+      verseEnd: grp.verseEnd,
+    };
+    setStaged(scr);
+    await updatePrefs({ navBook: grp.book, navChapter: grp.chapter, navVerse: grp.verseStart });
+    if (liveState.isLive) await pushLiveScripture(scr);
+    notify(`Loaded ${grp.reference} (${grp.translation})`, 'success');
+  };
+
   const handleSwitchLiveTranslation = async (code: string) => {
+    try {
+      await ensureTranslationReady(code);
+      await reloadDbMeta();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : `Could not load ${code} database.`, 'error');
+      return;
+    }
     await updatePrefs({ defaultTranslation: code });
+    // Preserve current displayed & staged scripture reference when switching translations
+    if (staged) {
+      const stagedGrp = await lookupScriptureGroup(
+        code,
+        staged.book,
+        staged.chapter,
+        staged.verseStart,
+        staged.verseEnd
+      );
+      if (stagedGrp) {
+        setStaged({
+          reference: stagedGrp.reference,
+          translation: stagedGrp.translation,
+          text: stagedGrp.text,
+          book: stagedGrp.book,
+          chapter: stagedGrp.chapter,
+          verseStart: stagedGrp.verseStart,
+          verseEnd: stagedGrp.verseEnd,
+        });
+      }
+    }
     if (liveState.scripture) {
       const grp = await lookupScriptureGroup(
         code,
@@ -726,12 +994,27 @@ export const LiveDashboard: React.FC = () => {
               <button
                 key={m}
                 type="button"
-                onClick={() => updatePrefs({ operatorMode: m })}
+                onClick={() => {
+                  // Explicit manual override cancels any pending auto-return timer
+                  clearAutoReturnTimer();
+                  prefsRef.current = { ...prefsRef.current, operatorMode: m };
+                  updatePrefs({ operatorMode: m });
+                }}
                 className={`rounded-md px-2.5 py-1 font-medium capitalize transition-colors ${
                   prefs.operatorMode === m ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
                 }`}
+                title={
+                  m === 'assisted' && modeCountdown !== null
+                    ? `Returns to Automatic Mode in ${modeCountdown}s of inactivity (click to hold manually)`
+                    : undefined
+                }
               >
                 {m} Mode
+                {m === 'assisted' && prefs.operatorMode === 'assisted' && modeCountdown !== null && (
+                  <span className="ml-1.5 font-mono text-[10px] text-indigo-200 tabular-nums">
+                    {modeCountdown}s
+                  </span>
+                )}
               </button>
             ))}
           </div>
@@ -1041,13 +1324,81 @@ export const LiveDashboard: React.FC = () => {
                 </span>
                 <span className="font-mono text-[10px] text-indigo-300">{prefs.defaultTranslation}</span>
               </div>
-              <input
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="John 3:16, shepherd, storm, grace…"
-                className="w-full rounded-lg border border-charcoal-600 bg-charcoal-900 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
-              />
+              <div className="relative">
+                <input
+                  type="search"
+                  aria-label="Manual Bible Search"
+                  value={searchQuery}
+                  onFocus={() => setShowSuggestions(true)}
+                  onBlur={() => window.setTimeout(() => setShowSuggestions(false), 160)}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    setActiveSuggestionIdx(0);
+                    setShowSuggestions(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowDown' && searchSuggestions.length > 0) {
+                      e.preventDefault();
+                      setShowSuggestions(true);
+                      setActiveSuggestionIdx((i) => Math.min(searchSuggestions.length - 1, i + 1));
+                    } else if (e.key === 'ArrowUp' && searchSuggestions.length > 0) {
+                      e.preventDefault();
+                      setActiveSuggestionIdx((i) => Math.max(0, i - 1));
+                    } else if (e.key === 'Escape') {
+                      setShowSuggestions(false);
+                    } else if (e.key === 'Enter') {
+                      e.preventDefault();
+                      if (showSuggestions && searchSuggestions[activeSuggestionIdx]) {
+                        handleSelectSearchSuggestion(searchSuggestions[activeSuggestionIdx]);
+                      } else {
+                        const parsed = parseBibleReference(searchQuery);
+                        if (parsed) {
+                          const nums = parsed.verseSpec.split('-').map((n) => parseInt(n.trim(), 10));
+                          handleSelectSearchSuggestion({
+                            label: `${parsed.book} ${parsed.chapter}:${parsed.verseSpec}`,
+                            subtitle: parsed.hasExplicitVerse ? 'Exact reference' : 'Open chapter',
+                            book: parsed.book,
+                            chapter: parsed.chapter,
+                            verseStart: nums[0] || 1,
+                            verseEnd: nums[1] || nums[0] || 1,
+                            kind: parsed.hasExplicitVerse ? 'exact' : 'chapter',
+                          });
+                        }
+                      }
+                    }
+                  }}
+                  placeholder="GN 13:1, PS 23, John 3 16, grace…"
+                  className="w-full rounded-lg border border-charcoal-600 bg-charcoal-900 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                />
+                {showSuggestions && searchSuggestions.length > 0 && (
+                  <div
+                    role="listbox"
+                    aria-label="Bible Reference Suggestions"
+                    className="absolute left-0 right-0 top-full z-20 mt-1 max-h-52 overflow-y-auto rounded-lg border border-charcoal-600 bg-charcoal-950 shadow-xl"
+                  >
+                    {searchSuggestions.map((sug, idx) => (
+                      <button
+                        key={`${sug.label}-${idx}`}
+                        type="button"
+                        role="option"
+                        aria-selected={idx === activeSuggestionIdx}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          handleSelectSearchSuggestion(sug);
+                        }}
+                        className={`flex w-full items-center justify-between px-2.5 py-1.5 text-left text-[11.5px] transition-colors ${
+                          idx === activeSuggestionIdx
+                            ? 'bg-indigo-600/30 text-white'
+                            : 'text-slate-300 hover:bg-charcoal-800'
+                        }`}
+                      >
+                        <span className="font-medium">{sug.label}</span>
+                        <span className="font-mono text-[9.5px] uppercase text-indigo-300">{sug.kind}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
               <select
                 value={searchBook}
                 onChange={(e) => setSearchBook(e.target.value)}
@@ -1115,6 +1466,9 @@ export const LiveDashboard: React.FC = () => {
                   type="button"
                   onClick={() => {
                     setSegments([]);
+                    setActiveTopics([]);
+                    setPendingVoiceNav(null);
+                    resetSermonContext();
                     contextRef.current = [];
                     processedSentencesRef.clear();
                   }}
@@ -1192,15 +1546,27 @@ export const LiveDashboard: React.FC = () => {
           {/* Dedicated Scripture Detection Queue */}
           <section className="flex shrink-0 flex-col rounded-xl border border-charcoal-750 bg-charcoal-900 overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-charcoal-750 px-4 py-2.5">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Sparkles className="h-3.5 w-3.5 text-purple-400" />
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
                   Scripture Detection Queue ({queue.length})
                 </h2>
+                {activeTopics.length > 0 && (
+                  <span
+                    className="rounded border border-purple-500/30 bg-purple-500/10 px-1.5 py-0.5 font-mono text-[9px] text-purple-200"
+                    title="Active sermon context topic"
+                  >
+                    {activeTopics[0]}
+                  </span>
+                )}
               </div>
               <div className="flex items-center gap-2">
                 <span className="hidden sm:inline font-mono text-[10px] text-slate-500">
-                  {prefs.operatorMode === 'assisted' ? 'MANUAL APPROVAL' : `AUTO >= ${prefs.autoDisplayThreshold}%`}
+                  {prefs.operatorMode === 'assisted'
+                    ? modeCountdown !== null
+                      ? `ASSISTED · AUTO IN ${modeCountdown}s`
+                      : 'MANUAL APPROVAL'
+                    : `AUTO >= ${prefs.autoDisplayThreshold}%`}
                 </span>
                 {queue.length > 0 && (
                   <button
@@ -1213,6 +1579,35 @@ export const LiveDashboard: React.FC = () => {
                 )}
               </div>
             </div>
+
+            {pendingVoiceNav && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-500/30 bg-indigo-500/10 px-3.5 py-2 text-xs">
+                <div className="min-w-0 flex-1">
+                  <span className="font-mono text-[9.5px] font-semibold uppercase tracking-wider text-indigo-300">
+                    Voice Command (Assisted Approval)
+                  </span>
+                  <p className="truncate text-[11.5px] text-slate-100">
+                    {pendingVoiceNav.reason} — <span className="italic text-slate-300">&ldquo;{pendingVoiceNav.spokenText}&rdquo;</span>
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setPendingVoiceNav(null)}
+                    className="rounded border border-charcoal-600 bg-charcoal-900 px-2.5 py-1 text-[10.5px] text-slate-300 hover:text-white"
+                  >
+                    Dismiss
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => executeVoiceNavCommand(pendingVoiceNav)}
+                    className="rounded bg-indigo-600 px-2.5 py-1 text-[10.5px] font-semibold text-white hover:bg-indigo-500"
+                  >
+                    Approve
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="min-h-[150px] max-h-[320px] overflow-y-auto p-3 space-y-2.5">
               {queue.length === 0 ? (
@@ -1326,7 +1721,8 @@ export const LiveDashboard: React.FC = () => {
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              triggerManualActivity();
                               setStaged({
                                 reference: item.reference,
                                 translation: item.translation,
@@ -1335,15 +1731,16 @@ export const LiveDashboard: React.FC = () => {
                                 chapter: item.chapter,
                                 verseStart: item.verseStart,
                                 verseEnd: item.verseEnd,
-                              })
-                            }
+                              });
+                            }}
                             className="rounded-md border border-charcoal-600 bg-charcoal-800 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-charcoal-750"
                           >
                             Preview
                           </button>
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
+                              triggerManualActivity();
                               pushLiveScripture({
                                 reference: item.reference,
                                 translation: item.translation,
@@ -1352,8 +1749,8 @@ export const LiveDashboard: React.FC = () => {
                                 chapter: item.chapter,
                                 verseStart: item.verseStart,
                                 verseEnd: item.verseEnd,
-                              })
-                            }
+                              });
+                            }}
                             className="rounded-md bg-gradient-to-r from-accent-blue to-indigo-600 px-3 py-1 text-[11px] font-semibold text-white hover:brightness-110"
                           >
                             Display
@@ -1385,7 +1782,18 @@ export const LiveDashboard: React.FC = () => {
                 st.readiness === 'ready' ? 'success' : 'error'
               );
             }}
-            onChangePosition={(pos) => {
+            onChangePosition={async (pos) => {
+              const translationChanged = pos.translation !== prefsRef.current.defaultTranslation;
+              if (translationChanged) {
+                try {
+                  await ensureTranslationReady(pos.translation);
+                  await reloadDbMeta();
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : `Could not load ${pos.translation}`, 'error');
+                  return;
+                }
+              }
+              triggerManualActivity();
               updatePrefs({
                 defaultTranslation: pos.translation,
                 navBook: pos.book,
@@ -1394,6 +1802,7 @@ export const LiveDashboard: React.FC = () => {
               });
             }}
             onSelectVersePreview={(grp) => {
+              triggerManualActivity();
               setStaged({
                 reference: grp.reference,
                 translation: grp.translation,
@@ -1716,6 +2125,7 @@ export const LiveDashboard: React.FC = () => {
         open={showSettings}
         onClose={() => setShowSettings(false)}
         prefs={prefs}
+        translations={translations}
         onUpdatePrefs={updatePrefs}
         aiStatus={aiStatus}
         onRefreshAiStatus={refreshAiStatus}

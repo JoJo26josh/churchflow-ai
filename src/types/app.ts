@@ -136,11 +136,37 @@ export interface BibleDbStatus {
   source: 'full-json' | 'starter-fallback' | 'indexeddb-custom' | 'none';
 }
 
+export type VoiceNavAction =
+  | 'next-verse'
+  | 'prev-verse'
+  | 'next-chapter'
+  | 'prev-chapter'
+  | 'prev-passage'
+  | 'goto-reference';
+
+export interface VoiceNavCommand {
+  id: string;
+  action: VoiceNavAction;
+  confidence: number;
+  spokenText: string;
+  reason: string;
+  reference?: {
+    book: string;
+    chapter: number;
+    verseStart: number;
+    verseEnd: number;
+    label: string;
+  };
+  detectedAt: string;
+}
+
 export interface AppPreferences {
   defaultTranslation: string;
   activeThemeId: string;
   operatorMode: OperatorMode;
   autoDisplayThreshold: number;
+  autoReturnEnabled: boolean;
+  autoReturnSeconds: number; // 10 (default), 25, or custom (5-600)
   speechProvider: SpeechProviderId;
   selectedDeviceId: string;
   echoCancellation: boolean;

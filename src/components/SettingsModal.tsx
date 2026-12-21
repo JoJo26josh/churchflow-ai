@@ -11,7 +11,7 @@ import {
   AlertCircle,
   Save,
 } from 'lucide-react';
-import type { AiProviderStatus, AppPreferences, DesktopDisplayInfo } from '../types/app';
+import type { AiProviderStatus, AppPreferences, BibleTranslation, DesktopDisplayInfo } from '../types/app';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -22,6 +22,7 @@ interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
   prefs: AppPreferences;
+  translations: BibleTranslation[];
   onUpdatePrefs: (patch: Partial<AppPreferences>) => Promise<void>;
   aiStatus: AiProviderStatus | null;
   onRefreshAiStatus: () => Promise<void>;
@@ -37,6 +38,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   onClose,
   prefs,
+  translations,
   onUpdatePrefs,
   aiStatus,
   onRefreshAiStatus,
@@ -232,6 +234,66 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   onChange={(e) => onUpdatePrefs({ autoDisplayThreshold: Number(e.target.value) })}
                   className="cf-slider mt-2 w-full"
                 />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-300">Default Bible Translation</label>
+                <select
+                  aria-label="Default Bible Translation"
+                  value={prefs.defaultTranslation}
+                  onChange={(e) => onUpdatePrefs({ defaultTranslation: e.target.value })}
+                  className="w-full rounded-lg border border-charcoal-600 bg-charcoal-900 px-3 py-1.5 text-xs text-white"
+                >
+                  {translations.map((tr) => (
+                    <option key={tr.code} value={tr.code}>
+                      {tr.code} — {tr.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] text-slate-300">
+                  <label className="flex cursor-pointer items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={prefs.autoReturnEnabled !== false}
+                      onChange={(e) => onUpdatePrefs({ autoReturnEnabled: e.target.checked })}
+                      className="rounded border-charcoal-600 bg-charcoal-900 text-indigo-500"
+                    />
+                    Auto-Return to Automatic Mode
+                  </label>
+                  <span className="font-mono text-indigo-300">
+                    {prefs.autoReturnEnabled === false ? 'OFF' : `${prefs.autoReturnSeconds || 10}s`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {[10, 25].map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      onClick={() => onUpdatePrefs({ autoReturnEnabled: true, autoReturnSeconds: sec })}
+                      className={`rounded-md border px-2.5 py-1 font-mono text-[10.5px] transition-colors ${
+                        prefs.autoReturnEnabled !== false && (prefs.autoReturnSeconds || 10) === sec
+                          ? 'border-indigo-400 bg-indigo-500/20 text-indigo-200'
+                          : 'border-charcoal-600 bg-charcoal-900 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                  <input
+                    type="number"
+                    min={5}
+                    max={600}
+                    aria-label="Custom auto-return seconds"
+                    value={prefs.autoReturnSeconds || 10}
+                    onChange={(e) => {
+                      const val = Math.max(5, Math.min(600, Number(e.target.value) || 10));
+                      onUpdatePrefs({ autoReturnEnabled: true, autoReturnSeconds: val });
+                    }}
+                    className="w-20 rounded-md border border-charcoal-600 bg-charcoal-900 px-2 py-1 font-mono text-[10.5px] text-white"
+                  />
+                  <span className="text-[10.5px] text-slate-500">sec</span>
+                </div>
               </div>
             </div>
 

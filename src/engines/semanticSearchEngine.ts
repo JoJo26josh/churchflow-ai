@@ -1,18 +1,19 @@
 import { BIBLICAL_CONCEPTS } from '../data/concepts';
 import { getVersesForTranslation, lookupScriptureGroup } from '../services/bibleDb';
 import { parseBibleReference } from '../lib/bibleData';
-import type { BibleVerse, DetectionType, QueueItem } from '../types/app';
+import type { BibleVerse, DetectionType, QueueItem, TranscriptHighlight } from '../types/app';
 import { detectSpokenReferences, buildHighlights } from './referenceDetector';
-import type { TranscriptHighlight } from '../types/app';
 
-// Dual-tier Semantic Bible Search Engine:
-// 1) Local offline zero-latency index: exact references + exact/near quotations +
-//    curated biblical story/parable/concept graph + TF-IDF cosine similarity across
-//    every verse in the selected IndexedDB Bible database (including custom imports!).
-// 2) Optional protected server/Electron LLM analysis when operator configures an API key.
-// Every suggested scripture is strictly fetched & verified against the local Bible DB.
+// Dual-tier Context-Aware Semantic Bible Detection Engine:
+// 1) Local offline zero-latency pipeline:
+//    - Explicit spoken reference detector
+//    - Expanded biblical story, miracle, parable, character & prophecy concept graph
+//    - Rolling sermon topic tracker (boosts related passages as the sermon develops)
+//    - Fast inverted-index TF-IDF & quotation overlap over the active Bible translation
+// 2) Optional protected server/Electron LLM semantic pass when operator supplies an API key.
+// Every single suggested scripture is strictly fetched & verified from the local Bible DB.
 
-  const STOP_WORDS = new Set([
+const STOP_WORDS = new Set([
   'the', 'and', 'for', 'that', 'with', 'this', 'from', 'have', 'were', 'was', 'are',
   'not', 'but', 'your', 'you', 'his', 'her', 'they', 'their', 'them', 'when', 'what',
   'which', 'into', 'also', 'there', 'then', 'about', 'would', 'could', 'should',
@@ -39,20 +40,20 @@ function makeItemId(ref: string, translation: string) {
   return `q-${translation}-${ref}`.toLowerCase().replace(/[^a-z0-9-]/g, '-');
 }
 
-// Compute fast inverted TF-IDF index lazily per translation (sub-5ms across 31,102 verses!)
 interface InvertedIndex {
   verseCount: number;
   verses: BibleVerse[];
   idf: Map<string, number>;
-  postings: Map<string, number[]>; // term -> verse array indices
+  postings: Map<string, number[]>;
   tokenCounts: Uint16Array;
 }
 
 const invertedCache = new Map<string, InvertedIndex>();
 
 async function getSemanticIndex(translationCode: string): Promise<InvertedIndex> {
-  const verses = await getVersesForTranslation(translationCode);
-  const existing = invertedCache.get(translationCode);
+  const code = translationCode.toUpperCase();
+  const verses = await getVersesForTranslation(code);
+  const existing = invertedCache.get(code);
   if (existing && existing.verseCount === verses.length) return existing;
 
   const postings = new Map<string, number[]>();
@@ -76,14 +77,33 @@ async function getSemanticIndex(translationCode: string): Promise<InvertedIndex>
     idf.set(tk, Math.log((verses.length + 1) / (list.length + 1)) + 1);
   }
   const built: InvertedIndex = { verseCount: verses.length, verses, idf, postings, tokenCounts };
-  invertedCache.set(translationCode, built);
+  invertedCache.set(code, built);
   return built;
+}
+
+// Temporary in-session sermon topic memory (decays gently as new themes emerge)
+const topicScores = new Map<string, number>();
+
+export function resetSermonContext(): void {
+  topicScores.clear();
+}
+
+export function getActiveSermonTopics(): Array<{ id: string; title: string; score: number }> {
+  return Array.from(topicScores.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([id, score]) => ({
+      id,
+      title: BIBLICAL_CONCEPTS.find((c) => c.id === id)?.title || id,
+      score: Math.round(score * 10) / 10,
+    }));
 }
 
 export interface AnalysisResult {
   items: QueueItem[];
   highlights: TranscriptHighlight[];
   usedExternalAi: boolean;
+  activeTopics: string[];
 }
 
 export async function analyzeTranscriptUtterance(params: {
@@ -95,7 +115,7 @@ export async function analyzeTranscriptUtterance(params: {
   const { sentence, recentContext, translationCode, enableExternalAi } = params;
   const cleanSentence = sentence.trim();
   if (!cleanSentence || cleanSentence.length < 4) {
-    return { items: [], highlights: [], usedExternalAi: false };
+    return { items: [], highlights: [], usedExternalAi: false, activeTopics: [] };
   }
 
   const found: QueueItem[] = [];
@@ -103,7 +123,16 @@ export async function analyzeTranscriptUtterance(params: {
   const nowIso = new Date().toISOString();
 
   const pushCandidate = (
-    grp: { reference: string; book: string; chapter: number; verseStart: number; verseEnd: number; verseSpec: string; translation: string; text: string },
+    grp: {
+      reference: string;
+      book: string;
+      chapter: number;
+      verseStart: number;
+      verseEnd: number;
+      verseSpec: string;
+      translation: string;
+      text: string;
+    },
     detectionType: DetectionType,
     confidence: number,
     reason: string
@@ -122,7 +151,7 @@ export async function analyzeTranscriptUtterance(params: {
       translation: grp.translation,
       text: grp.text,
       detectionType,
-      confidence: Math.round(Math.min(99, Math.max(40, confidence))),
+      confidence: Math.round(Math.min(99, Math.max(45, confidence))),
       reason,
       detectedAt: nowIso,
       sourceSentence: cleanSentence,
@@ -130,7 +159,7 @@ export async function analyzeTranscriptUtterance(params: {
     });
   };
 
-  // 1) Fast deterministic spoken reference extraction
+  // 1) Explicit spoken Bible references
   const spokenRefs = detectSpokenReferences(cleanSentence);
   const highlights = buildHighlights(cleanSentence, spokenRefs);
 
@@ -141,8 +170,16 @@ export async function analyzeTranscriptUtterance(params: {
     }
   }
 
-  // 2) Semantic Knowledge Graph (stories, miracles, parables, characters, concepts)
-  const combinedText = `${recentContext.slice(-2).join(' ')} ${cleanSentence}`.toLowerCase();
+  // 2) Rolling context-aware biblical concept/story/miracle/parable graph
+  // Decay existing topic weights gently so sermon topic stays fluid
+  for (const [tid, sc] of topicScores.entries()) {
+    const next = sc * 0.82;
+    if (next < 0.8) topicScores.delete(tid);
+    else topicScores.set(tid, next);
+  }
+
+  const contextWindow = recentContext.slice(-6).join(' ');
+  const combinedText = `${contextWindow} ${cleanSentence}`.toLowerCase();
   const sentenceLower = cleanSentence.toLowerCase();
   const sentenceTokens = tokenize(cleanSentence);
   const combinedTokens = new Set(tokenize(combinedText));
@@ -150,34 +187,54 @@ export async function analyzeTranscriptUtterance(params: {
   const conceptHits: Array<{ concept: (typeof BIBLICAL_CONCEPTS)[number]; score: number; matchedReasons: string[] }> = [];
   for (const concept of BIBLICAL_CONCEPTS) {
     let score = 0;
+    let directPhraseHits = 0;
+    let directKwHits = 0;
     const matchedReasons: string[] = [];
 
     for (const phrase of concept.phrases) {
       if (sentenceLower.includes(phrase)) {
-        score += 5;
+        score += 6.2;
+        directPhraseHits++;
         matchedReasons.push(`"${phrase}"`);
       } else if (combinedText.includes(phrase)) {
-        score += 2.5;
+        score += 2.2;
         matchedReasons.push(`context: "${phrase}"`);
       }
     }
-    let kwHits = 0;
     for (const kw of concept.keywords) {
       if (sentenceTokens.includes(kw)) {
-        score += 1.6;
-        kwHits++;
+        score += 1.9;
+        directKwHits++;
       } else if (combinedTokens.has(kw)) {
-        score += 0.65;
+        score += 0.6;
       }
     }
-    if (score >= 4.2 || (concept.type === 'bible_story' && kwHits >= 3)) {
-      conceptHits.push({ concept, score, matchedReasons });
+
+    // Never fire solely from stale context when the current sentence has zero relevant signal
+    if (directPhraseHits === 0 && directKwHits === 0) continue;
+    if (directPhraseHits === 0 && directKwHits < 2) continue;
+
+    // Add gentle boost if this concept is already part of the developing sermon topic
+    const runningTopicBoost = topicScores.get(concept.id) || 0;
+    const totalScore = score + Math.min(2.5, runningTopicBoost * 0.25);
+
+    // Require strong phrase OR multi-keyword alignment — never weak single-word noise!
+    const passesThreshold =
+      directPhraseHits >= 1 ||
+      (concept.type === 'bible_story' && directKwHits >= 2 && score >= 3.8) ||
+      (directKwHits >= 3 && score >= 4.0);
+
+    if (passesThreshold) {
+      topicScores.set(concept.id, (topicScores.get(concept.id) || 0) + Math.min(5, score * 0.55));
+      conceptHits.push({ concept, score: totalScore, matchedReasons });
     }
   }
 
   conceptHits.sort((a, b) => b.score - a.score);
+  const activeTopics = getActiveSermonTopics().map((t) => t.title);
+
   for (const hit of conceptHits.slice(0, 2)) {
-    const conf = Math.min(94, 62 + hit.score * 4.5);
+    const conf = Math.min(96, 66 + hit.score * 4.2);
     const reason =
       hit.matchedReasons.length > 0
         ? `${hit.concept.title} (${hit.matchedReasons.slice(0, 2).join(', ')})`
@@ -190,16 +247,16 @@ export async function analyzeTranscriptUtterance(params: {
     }
   }
 
-  // 3) Fast inverted-index quotation & TF-IDF cosine search over local Bible DB (31,102 verses in <5ms)
+  // 3) Fast inverted-index quotation & semantic TF-IDF search across active translation DB
   const { verses, idf, postings, tokenCounts } = await getSemanticIndex(translationCode);
-  if (sentenceTokens.length >= 3) {
+  if (sentenceTokens.length >= 4) {
     const uniqQuery = Array.from(new Set(sentenceTokens));
     let qWeightSum = 0;
     const hitAccum = new Map<number, { hits: number; weight: number }>();
 
     for (const tk of uniqQuery) {
       const list = postings.get(tk);
-      if (!list || list.length > 3500) continue; // skip ultra-frequent words ("lord", "god", "shall") for precision & speed
+      if (!list || list.length > 2200) continue;
       const w = idf.get(tk) || 1;
       qWeightSum += w * w;
       for (let j = 0; j < list.length; j++) {
@@ -217,11 +274,11 @@ export async function analyzeTranscriptUtterance(params: {
     const scoredVerses: Array<{ verse: BibleVerse; quoteScore: number; cosine: number }> = [];
     if (qWeightSum > 0) {
       for (const [idx, acc] of hitAccum.entries()) {
-        if (acc.hits < 3) continue;
+        if (acc.hits < 3) continue; // strict anti-noise threshold
         const vtCount = tokenCounts[idx] || 4;
         const quoteScore = uniqQuery.length >= 4 ? acc.hits / Math.max(4, Math.min(uniqQuery.length, vtCount)) : 0;
         const cosine = acc.weight / Math.sqrt(qWeightSum * Math.max(1, vtCount * 8));
-        if (quoteScore >= 0.55 || cosine >= 0.42) {
+        if (quoteScore >= 0.62 || (acc.hits >= 4 && cosine >= 0.50)) {
           scoredVerses.push({ verse: verses[idx], quoteScore, cosine });
         }
       }
@@ -229,17 +286,17 @@ export async function analyzeTranscriptUtterance(params: {
     scoredVerses.sort((a, b) => b.quoteScore * 1.4 + b.cosine - (a.quoteScore * 1.4 + a.cosine));
 
     for (const sv of scoredVerses.slice(0, 3)) {
-      const isQuote = sv.quoteScore >= 0.6;
+      const isQuote = sv.quoteScore >= 0.62;
       const grp = await lookupScriptureGroup(translationCode, sv.verse.book, sv.verse.chapter, sv.verse.verse);
       if (!grp) continue;
-      const conf = isQuote ? 88 + sv.quoteScore * 10 : 58 + sv.cosine * 45;
+      const conf = isQuote ? 88 + sv.quoteScore * 10 : 62 + sv.cosine * 40;
       pushCandidate(
         grp,
         isQuote ? 'exact_quotation' : 'semantic_match',
         conf,
         isQuote
           ? `High wording match (${Math.round(sv.quoteScore * 100)}% token overlap with verse)`
-          : `Semantic match across local Bible index (${Math.round(Math.min(99, sv.cosine * 140))}% relevance)`
+          : `Semantic match in ${translationCode.toUpperCase()} (${Math.round(Math.min(98, sv.cosine * 135))}% relevance)`
       );
     }
   }
@@ -254,7 +311,7 @@ export async function analyzeTranscriptUtterance(params: {
       if (window.churchflowDesktop) {
         const res = await window.churchflowDesktop.analyzeSemantic({
           sentence: cleanSentence,
-          context: recentContext.slice(-5),
+          context: recentContext.slice(-6),
           availableBooks: books,
         });
         aiSuggestions = res.suggestions || [];
@@ -265,7 +322,7 @@ export async function analyzeTranscriptUtterance(params: {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             sentence: cleanSentence,
-            context: recentContext.slice(-5),
+            context: recentContext.slice(-6),
             availableBooks: books,
           }),
         });
@@ -292,11 +349,10 @@ export async function analyzeTranscriptUtterance(params: {
         }
       }
     } catch {
-      // Gracefully fall back to local offline index without interrupting preaching detection
+      // Gracefully keep offline local detections running
     }
   }
 
-  // Sort: exact references first, then quotations, stories, semantic by confidence
   const rank: Record<DetectionType, number> = {
     exact_reference: 0,
     exact_quotation: 1,
@@ -306,5 +362,5 @@ export async function analyzeTranscriptUtterance(params: {
   };
   found.sort((a, b) => rank[a.detectionType] - rank[b.detectionType] || b.confidence - a.confidence);
 
-  return { items: found.slice(0, 6), highlights, usedExternalAi };
+  return { items: found.slice(0, 6), highlights, usedExternalAi, activeTopics };
 }

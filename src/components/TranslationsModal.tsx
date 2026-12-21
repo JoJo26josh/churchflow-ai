@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import { X, Upload, Trash2, Download, Check, ArrowLeftRight, BookOpen } from 'lucide-react';
 import {
+  AUTHORIZED_LICENSED_CATALOG,
   compareAcrossTranslations,
   deleteCustomTranslation,
+  ensureTranslationReady,
   importCustomTranslation,
   searchBibleVerses,
   updateSingleVerse,
@@ -208,13 +210,23 @@ export const TranslationsModal: React.FC<TranslationsModalProps> = ({
                           )}
                         </div>
                         <p className="mt-1 text-xs text-slate-400">{tr.description}</p>
-                        <p className="mt-1 font-mono text-[10px] text-slate-500">{tr.verseCount} verses indexed locally</p>
+                        <p className="mt-1 font-mono text-[10px] text-slate-500">
+                          {tr.verseCount > 0 ? `${tr.verseCount.toLocaleString()} verses indexed locally` : 'Ready offline — loads full 66-book Bible on first select'}
+                        </p>
                       </div>
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
                           disabled={isDef}
-                          onClick={() => onSetDefault(tr.code)}
+                          onClick={async () => {
+                            try {
+                              await ensureTranslationReady(tr.code);
+                              await onChanged();
+                              onSetDefault(tr.code);
+                            } catch (err) {
+                              notify(err instanceof Error ? err.message : `Failed to load ${tr.code}`, 'error');
+                            }
+                          }}
                           className="inline-flex items-center gap-1 rounded-lg border border-charcoal-600 bg-charcoal-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-charcoal-750 disabled:opacity-60"
                         >
                           {isDef ? (
@@ -249,6 +261,49 @@ export const TranslationsModal: React.FC<TranslationsModalProps> = ({
                     </div>
                   );
                 })}
+              </div>
+
+              {/* Authorized / Licensed Translations (Bring Your Own Copy — never scraped or bundled without license) */}
+              <div className="space-y-2.5 border-t border-charcoal-750 pt-4">
+                <div>
+                  <h3 className="text-xs font-semibold text-white">Licensed Translations (Bring Your Own Authorized Copy)</h3>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    NKJV, ESV, NIV, and AMP are copyrighted and are never scraped or illegally bundled. Import a licensed TXT, CSV, or JSON copy you own, or use an authorized publisher API.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {AUTHORIZED_LICENSED_CATALOG.filter(
+                    (cat) => !translations.some((t) => t.code.toUpperCase() === cat.code)
+                  ).map((cat) => (
+                    <div
+                      key={cat.code}
+                      className="flex flex-col justify-between gap-2 rounded-xl border border-charcoal-750 bg-charcoal-900/70 p-3"
+                    >
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="rounded bg-charcoal-800 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300">
+                            {cat.code}
+                          </span>
+                          <span className="text-xs font-medium text-white truncate">{cat.name}</span>
+                        </div>
+                        <p className="mt-1 text-[10.5px] leading-snug text-slate-400">{cat.integrationNote}</p>
+                        <p className="mt-0.5 font-mono text-[9.5px] text-slate-500">{cat.publisher}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCode(cat.code);
+                          setName(cat.name);
+                          setDescription(`Licensed ${cat.code} import (${cat.publisher})`);
+                          setTab('import');
+                        }}
+                        className="w-fit rounded-md border border-indigo-400/40 bg-indigo-500/10 px-2.5 py-1 text-[10.5px] font-medium text-indigo-200 hover:bg-indigo-500/20"
+                      >
+                        Import Licensed Copy →
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
 
               {/* Inline verse editor */}

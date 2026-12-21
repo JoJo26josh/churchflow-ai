@@ -1,7 +1,8 @@
 import type { DetectionType } from '../types/app';
 
-// Semantic biblical knowledge graph mapping stories, miracles, parables, characters,
-// and doctrinal themes directly to verified scripture passages in our database.
+// Comprehensive semantic biblical knowledge graph covering Old & New Testament stories,
+// miracles, parables, characters, locations, prophecies, and teachings.
+// Every passage anchor points to real verses verified against the local Bible database.
 
 export interface ConceptEntry {
   id: string;
@@ -19,48 +20,200 @@ export interface ConceptEntry {
 }
 
 export const BIBLICAL_CONCEPTS: ConceptEntry[] = [
+  // ============== OLD TESTAMENT EVENTS & STORIES ==============
   {
     id: 'creation',
     title: 'Creation of the World',
     type: 'bible_story',
-    keywords: ['creation', 'created', 'beginning', 'heavens', 'earth', 'light', 'darkness', 'void', 'genesis'],
-    phrases: ['in the beginning', 'created the heavens', 'created the heaven', 'let there be light', 'god created man', 'made in his image'],
+    keywords: ['creation', 'created', 'beginning', 'heavens', 'earth', 'light', 'darkness', 'void', 'adam', 'eve', 'eden', 'genesis'],
+    phrases: ['in the beginning', 'created the heavens', 'created the heaven', 'let there be light', 'god created man', 'made in his image', 'garden of eden'],
     passages: [
-      { book: 'Genesis', chapter: 1, verseStart: 1, verseEnd: 3, note: 'Creation account — heavens, earth, and light' },
+      { book: 'Genesis', chapter: 1, verseStart: 1, verseEnd: 3, note: 'Creation — heavens, earth, and light' },
       { book: 'Genesis', chapter: 1, verseStart: 27, verseEnd: 27, note: 'Humanity created in the image of God' },
       { book: 'John', chapter: 1, verseStart: 1, verseEnd: 1, note: 'The Word present at creation' },
     ],
   },
   {
-    id: 'baptism-of-jesus',
-    title: 'Baptism of Jesus',
+    id: 'noah-ark',
+    title: 'Noah and the Ark',
     type: 'bible_story',
-    keywords: ['baptized', 'baptism', 'baptise', 'jordan', 'dove', 'john', 'river', 'heaven', 'opened', 'beloved', 'pleased'],
-    phrases: ['jordan river', 'baptized him', 'john baptized', 'descending like a dove', 'beloved son', 'well pleased'],
+    keywords: ['noah', 'ark', 'flood', 'rain', 'gopher', 'rainbow', 'covenant', 'dove', 'olive', 'animals', 'pairs', 'forty', 'deluge'],
+    phrases: ['noah building the ark', 'noah built the ark', 'noah and the ark', 'build an ark', 'great flood', 'two by two', 'bow in the cloud', 'forty days and forty nights'],
     passages: [
-      { book: 'Matthew', chapter: 3, verseStart: 13, verseEnd: 17, note: 'Gospel of Matthew — Jesus baptized by John at the Jordan' },
-      { book: 'Mark', chapter: 1, verseStart: 9, verseEnd: 11, note: 'Gospel of Mark — Baptism of Jesus and voice from heaven' },
-      { book: 'Luke', chapter: 3, verseStart: 21, verseEnd: 22, note: 'Gospel of Luke — Spirit descending like a dove' },
-      { book: 'John', chapter: 1, verseStart: 29, verseEnd: 34, note: 'Gospel of John — John testifies of the Lamb of God' },
+      { book: 'Genesis', chapter: 6, verseStart: 13, verseEnd: 14, note: 'God commands Noah to build the ark of gopher wood' },
+      { book: 'Genesis', chapter: 6, verseStart: 22, verseEnd: 22, note: 'Noah obeys all that God commanded' },
+      { book: 'Genesis', chapter: 7, verseStart: 11, verseEnd: 12, note: 'The fountains of the great deep and rain forty days' },
+      { book: 'Genesis', chapter: 9, verseStart: 13, verseEnd: 16, note: 'God’s covenant rainbow after the flood' },
+    ],
+  },
+  {
+    id: 'abraham-lot-separation',
+    title: 'Abram and Lot Separate (Genesis 13)',
+    type: 'bible_story',
+    keywords: ['abram', 'abraham', 'lot', 'mamre', 'hebron', 'bethel', 'herdsmen', 'sodom', 'plain', 'jordan'],
+    phrases: ['abram and lot', 'plain of mamre', 'built there an altar', 'herdmen of abram', 'lift up now thine eyes'],
+    passages: [
+      { book: 'Genesis', chapter: 13, verseStart: 1, verseEnd: 4, note: 'Abram returns from Egypt to Bethel' },
+      { book: 'Genesis', chapter: 13, verseStart: 14, verseEnd: 18, note: 'God’s promise to Abram and the altar at Mamre' },
+    ],
+  },
+  {
+    id: 'abraham-isaac',
+    title: 'Abraham & Isaac on Mount Moriah',
+    type: 'bible_story',
+    keywords: ['abraham', 'isaac', 'moriah', 'sacrifice', 'altar', 'ram', 'thicket', 'jehovah', 'jireh', 'burnt', 'offering'],
+    phrases: ['god will provide', 'ram caught in a thicket', 'jehovah jireh', 'binding of isaac', 'mount moriah'],
+    passages: [
+      { book: 'Genesis', chapter: 22, verseStart: 7, verseEnd: 8, note: 'God Himself will provide a lamb' },
+      { book: 'Genesis', chapter: 22, verseStart: 12, verseEnd: 14, note: 'The LORD provides a ram — Jehovah-jireh' },
+    ],
+  },
+  {
+    id: 'moses-red-sea',
+    title: 'Moses Parting the Red Sea',
+    type: 'bible_story',
+    keywords: ['moses', 'red', 'sea', 'parted', 'parting', 'divided', 'pharaoh', 'egypt', 'egyptians', 'chariots', 'dry', 'ground', 'israel', 'israelites', 'rod', 'staff'],
+    phrases: ['parting the red sea', 'parted the red sea', 'moses parted', 'stand still and see', 'salvation of the lord', 'walked on dry ground', 'cross the red sea', 'red sea'],
+    passages: [
+      { book: 'Exodus', chapter: 14, verseStart: 13, verseEnd: 14, note: 'Fear ye not, stand still, and see the salvation of the LORD' },
+      { book: 'Exodus', chapter: 14, verseStart: 21, verseEnd: 22, note: 'Moses stretches out his hand and the waters divide' },
+      { book: 'Exodus', chapter: 14, verseStart: 27, verseEnd: 28, note: 'The sea returns over Pharaoh’s army' },
+    ],
+  },
+  {
+    id: 'ten-commandments',
+    title: 'The Ten Commandments (Mount Sinai)',
+    type: 'bible_story',
+    keywords: ['commandments', 'sinai', 'tablets', 'moses', 'idols', 'sabbath', 'honor', 'honour', 'steal', 'covet', 'adultery'],
+    phrases: ['ten commandments', 'mount sinai', 'no other gods', 'honour thy father and thy mother'],
+    passages: [
+      { book: 'Exodus', chapter: 20, verseStart: 1, verseEnd: 3, note: 'God speaks the Ten Commandments on Sinai' },
+      { book: 'Exodus', chapter: 20, verseStart: 12, verseEnd: 17, note: 'Commands concerning family and neighbors' },
+    ],
+  },
+  {
+    id: 'joshua-jericho',
+    title: 'Walls of Jericho Fall',
+    type: 'bible_story',
+    keywords: ['joshua', 'jericho', 'walls', 'trumpet', 'trumpets', 'shout', 'marched', 'seven', 'fell', 'ram', 'horns'],
+    phrases: ['walls of jericho', 'march around jericho', 'shout for the lord', 'wall fell down flat'],
+    passages: [
+      { book: 'Joshua', chapter: 6, verseStart: 15, verseEnd: 16, note: 'On the seventh day, the people shout' },
+      { book: 'Joshua', chapter: 6, verseStart: 20, verseEnd: 20, note: 'The wall fell down flat' },
     ],
   },
   {
     id: 'david-and-goliath',
     title: 'David and Goliath',
     type: 'bible_story',
-    keywords: ['david', 'goliath', 'shepherd', 'giant', 'philistine', 'sling', 'stone', 'battle', 'trusted', 'armor'],
-    phrases: ['shepherd boy', 'defeated a giant', 'sling and a stone', 'david and goliath', 'battle is the lord', 'giant philistine'],
+    keywords: ['david', 'goliath', 'shepherd', 'giant', 'philistine', 'philistines', 'sling', 'stone', 'stones', 'battle', 'trusted', 'armor', 'armour', 'elah', 'defeating', 'defeated'],
+    phrases: ['david and goliath', 'david defeating goliath', 'david defeated goliath', 'shepherd boy', 'defeated a giant', 'sling and a stone', 'battle is the lord', 'giant philistine', 'five smooth stones'],
     passages: [
       { book: '1 Samuel', chapter: 17, verseStart: 45, verseEnd: 47, note: 'David confronts Goliath in the name of the LORD' },
       { book: '1 Samuel', chapter: 17, verseStart: 49, verseEnd: 50, note: 'David defeats the giant with a sling and stone' },
+      { book: '1 Samuel', chapter: 17, verseStart: 40, verseEnd: 40, note: 'David chooses five smooth stones and his sling' },
+    ],
+  },
+  {
+    id: 'elijah-baal',
+    title: 'Elijah and the Prophets of Baal (Mount Carmel)',
+    type: 'bible_story',
+    keywords: ['elijah', 'baal', 'carmel', 'prophets', 'altar', 'fire', 'trench', 'water', 'bullock', 'consumed', 'ahab'],
+    phrases: ['prophets of baal', 'mount carmel', 'elijah and the prophets', 'god that answereth by fire', 'halt ye between two opinions', 'fire of the lord fell'],
+    passages: [
+      { book: '1 Kings', chapter: 18, verseStart: 21, verseEnd: 21, note: 'Elijah challenges Israel: choose the LORD or Baal' },
+      { book: '1 Kings', chapter: 18, verseStart: 24, verseEnd: 24, note: '"The God that answereth by fire, let him be God"' },
+      { book: '1 Kings', chapter: 18, verseStart: 36, verseEnd: 39, note: 'Elijah prays and fire falls from heaven' },
+    ],
+  },
+  {
+    id: 'fiery-furnace',
+    title: 'Shadrach, Meshach & Abednego (Fiery Furnace)',
+    type: 'bible_story',
+    keywords: ['shadrach', 'meshach', 'abednego', 'furnace', 'fiery', 'nebuchadnezzar', 'bow', 'statue', 'flames', 'fourth', 'man'],
+    phrases: ['fiery furnace', 'burning fiery furnace', 'fourth man in the fire', 'three hebrew boys', 'will not bow'],
+    passages: [
+      { book: 'Daniel', chapter: 3, verseStart: 17, verseEnd: 18, note: 'Our God is able to deliver us — but if not' },
+      { book: 'Daniel', chapter: 3, verseStart: 24, verseEnd: 25, note: 'Four men walking loose in the fire' },
+    ],
+  },
+  {
+    id: 'daniel-lions-den',
+    title: 'Daniel in the Lions’ Den',
+    type: 'bible_story',
+    keywords: ['daniel', 'lion', 'lions', 'den', 'darius', 'angel', 'shut', 'mouths', 'prayed', 'window', 'jerusalem', 'sealed', 'decree'],
+    phrases: ['lions den', "lion's den", "lions' den", 'daniel in the lions', 'den of lions', 'shut the lions mouths', 'god sent his angel'],
+    passages: [
+      { book: 'Daniel', chapter: 6, verseStart: 16, verseEnd: 16, note: 'Daniel cast into the den of lions' },
+      { book: 'Daniel', chapter: 6, verseStart: 20, verseEnd: 23, note: 'God sent His angel and shut the lions’ mouths' },
+      { book: 'Daniel', chapter: 6, verseStart: 10, verseEnd: 10, note: 'Daniel continues praying three times a day' },
+    ],
+  },
+  {
+    id: 'jonah-fish',
+    title: 'Jonah and the Great Fish',
+    type: 'bible_story',
+    keywords: ['jonah', 'whale', 'fish', 'nineveh', 'tarshish', 'belly', 'storm', 'overboard', 'swallowed', 'fled'],
+    phrases: ['jonah and the whale', 'great fish', 'belly of the fish', 'flee to tarshish', 'three days and three nights'],
+    passages: [
+      { book: 'Jonah', chapter: 1, verseStart: 17, verseEnd: 17, note: 'The LORD prepared a great fish to swallow Jonah' },
+      { book: 'Jonah', chapter: 2, verseStart: 1, verseEnd: 2, note: 'Jonah prays from inside the fish' },
+      { book: 'Jonah', chapter: 2, verseStart: 10, verseEnd: 10, note: 'The fish vomits Jonah onto dry land' },
+    ],
+  },
+  {
+    id: 'suffering-servant',
+    title: 'Prophecy of the Suffering Servant (Isaiah 53)',
+    type: 'related_teaching',
+    keywords: ['isaiah', 'stripes', 'healed', 'transgressions', 'iniquities', 'bruised', 'wounded', 'lamb', 'slaughter', 'sheep', 'gone', 'astray'],
+    phrases: ['by his stripes we are healed', 'wounded for our transgressions', 'all we like sheep have gone astray', 'suffering servant', 'man of sorrows'],
+    passages: [
+      { book: 'Isaiah', chapter: 53, verseStart: 4, verseEnd: 6, note: 'He was wounded for our transgressions; by His stripes we are healed' },
+    ],
+  },
+
+  // ============== NEW TESTAMENT STORIES, MIRACLES & PARABLES ==============
+  {
+    id: 'baptism-of-jesus',
+    title: 'Baptism of Jesus',
+    type: 'bible_story',
+    keywords: ['baptized', 'baptism', 'baptise', 'baptist', 'jordan', 'dove', 'river', 'heaven', 'opened', 'beloved', 'pleased', 'spirit', 'descending'],
+    phrases: ['baptism of jesus', 'jesus was baptized', 'jesus baptized', 'jordan river', 'baptized him', 'john baptized', 'descending like a dove', 'beloved son', 'well pleased'],
+    passages: [
+      { book: 'Matthew', chapter: 3, verseStart: 13, verseEnd: 17, note: 'Matthew — Jesus baptized by John at the Jordan' },
+      { book: 'Mark', chapter: 1, verseStart: 9, verseEnd: 11, note: 'Mark — Baptism of Jesus and voice from heaven' },
+      { book: 'Luke', chapter: 3, verseStart: 21, verseEnd: 22, note: 'Luke — Holy Ghost descends in bodily shape like a dove' },
+    ],
+  },
+  {
+    id: 'feeding-5000',
+    title: 'Jesus Feeding the Five Thousand',
+    type: 'bible_story',
+    keywords: ['five', 'thousand', 'loaves', 'fishes', 'fish', 'bread', 'baskets', 'boy', 'lad', 'barley', 'multitude', 'fed', 'feeding', 'twelve', 'fragments', 'hungry'],
+    phrases: ['feeding the five thousand', 'feeding five thousand', 'fed five thousand', 'five loaves and two fish', 'five loaves and two fishes', 'twelve baskets', 'five thousand men', 'little boy lunch'],
+    passages: [
+      { book: 'Matthew', chapter: 14, verseStart: 13, verseEnd: 21, note: 'Matthew — Jesus multiplies five loaves and two fishes' },
+      { book: 'Mark', chapter: 6, verseStart: 30, verseEnd: 44, note: 'Mark — Multitude eats and fills twelve baskets' },
+      { book: 'Luke', chapter: 9, verseStart: 10, verseEnd: 17, note: 'Luke — Feeding of the five thousand at Bethsaida' },
+      { book: 'John', chapter: 6, verseStart: 1, verseEnd: 14, note: 'John — Lad with five barley loaves and two small fishes' },
+    ],
+  },
+  {
+    id: 'walks-on-water',
+    title: 'Jesus Walks on Water',
+    type: 'bible_story',
+    keywords: ['peter', 'water', 'walked', 'walking', 'waves', 'sinking', 'sink', 'galilee', 'fourth', 'watch', 'boat', 'ship'],
+    phrases: ['walked on water', 'walking on the water', 'walks on water', 'peter walked on', 'lord save me', 'little faith'],
+    passages: [
+      { book: 'Matthew', chapter: 14, verseStart: 22, verseEnd: 33, note: 'Jesus walks on the sea and saves sinking Peter' },
     ],
   },
   {
     id: 'calms-the-storm',
     title: 'Jesus Calms the Storm',
     type: 'bible_story',
-    keywords: ['storm', 'tempest', 'wind', 'waves', 'sea', 'boat', 'ship', 'disciples', 'frightened', 'afraid', 'asleep', 'calm', 'still'],
-    phrases: ['calmed the storm', 'wind and the sea', 'peace be still', 'disciples were frightened', 'great calm', 'winds and the waves', 'obey him'],
+    keywords: ['storm', 'tempest', 'wind', 'waves', 'sea', 'boat', 'ship', 'disciples', 'frightened', 'afraid', 'asleep', 'calm', 'still', 'rebuked'],
+    phrases: ['calmed the storm', 'calms the storm', 'wind and the sea', 'peace be still', 'disciples were frightened', 'great calm', 'winds and the waves', 'obey him', 'commanded the wind'],
     passages: [
       { book: 'Matthew', chapter: 8, verseStart: 23, verseEnd: 27, note: 'Matthew — Jesus rebukes the winds and the sea' },
       { book: 'Mark', chapter: 4, verseStart: 35, verseEnd: 41, note: 'Mark — "Peace, be still" during the storm' },
@@ -71,8 +224,8 @@ export const BIBLICAL_CONCEPTS: ConceptEntry[] = [
     id: 'good-samaritan',
     title: 'Parable of the Good Samaritan',
     type: 'bible_story',
-    keywords: ['samaritan', 'wounded', 'stranger', 'thieves', 'robbed', 'priest', 'compassion', 'jericho', 'neighbor', 'neighbour', 'inn', 'ignored'],
-    phrases: ['good samaritan', 'wounded stranger', 'passed by on the other side', 'fell among thieves', 'bound up his wounds', 'helped a wounded'],
+    keywords: ['samaritan', 'wounded', 'stranger', 'thieves', 'robbed', 'priest', 'levite', 'compassion', 'jericho', 'neighbor', 'neighbour', 'inn', 'ignored'],
+    phrases: ['good samaritan', 'wounded stranger', 'passed by on the other side', 'fell among thieves', 'bound up his wounds', 'helped a wounded', 'who is my neighbor'],
     passages: [
       { book: 'Luke', chapter: 10, verseStart: 30, verseEnd: 34, note: 'Good Samaritan — compassion for the wounded traveler' },
       { book: 'Luke', chapter: 10, verseStart: 37, verseEnd: 37, note: '"Go, and do thou likewise"' },
@@ -82,10 +235,65 @@ export const BIBLICAL_CONCEPTS: ConceptEntry[] = [
     id: 'prodigal-son',
     title: 'Parable of the Prodigal Son',
     type: 'bible_story',
-    keywords: ['prodigal', 'father', 'ran', 'lost', 'found', 'son', 'compassion', 'returned', 'home', 'embraced', 'kissed'],
-    phrases: ['prodigal son', 'was lost and is found', 'ran to his son', 'dead and is alive again', 'came back to his father'],
+    keywords: ['prodigal', 'father', 'ran', 'lost', 'found', 'son', 'compassion', 'returned', 'home', 'embraced', 'kissed', 'ring', 'robe', 'calf', 'swine', 'inheritance', 'younger'],
+    phrases: ['prodigal son', 'was lost and is found', 'ran to his son', 'dead and is alive again', 'came back to his father', 'fatted calf', 'far country'],
     passages: [
-      { book: 'Luke', chapter: 15, verseStart: 20, verseEnd: 24, note: 'The father welcomes back the lost son' },
+      { book: 'Luke', chapter: 15, verseStart: 11, verseEnd: 32, note: 'Complete parable of the Prodigal Son and forgiving father' },
+    ],
+  },
+  {
+    id: 'lost-sheep',
+    title: 'Parable of the Lost Sheep',
+    type: 'bible_story',
+    keywords: ['ninety', 'nine', 'hundred', 'sheep', 'wilderness', 'lost', 'rejoice', 'shoulders', 'shepherd'],
+    phrases: ['lost sheep', 'leave the ninety-nine', 'ninety and nine', 'found my sheep'],
+    passages: [
+      { book: 'Luke', chapter: 15, verseStart: 4, verseEnd: 7, note: 'Joy in heaven over one sinner that repenteth' },
+    ],
+  },
+  {
+    id: 'resurrection',
+    title: 'The Resurrection of Jesus',
+    type: 'bible_story',
+    keywords: ['resurrection', 'risen', 'easter', 'tomb', 'empty', 'grave', 'alive', 'third', 'day', 'sepulchre', 'stone', 'rolled', 'mary', 'magdalene'],
+    phrases: ['resurrection of jesus', 'he is risen', 'empty tomb', 'rose from the dead', 'not here', 'conquered death', 'rolled away the stone', 'third day he rose'],
+    passages: [
+      { book: 'Matthew', chapter: 28, verseStart: 1, verseEnd: 10, note: 'Matthew — Angel announces "He is risen"' },
+      { book: 'Mark', chapter: 16, verseStart: 1, verseEnd: 8, note: 'Mark — Women find the empty tomb' },
+      { book: 'Luke', chapter: 24, verseStart: 1, verseEnd: 12, note: 'Luke — "Why seek ye the living among the dead?"' },
+      { book: 'John', chapter: 20, verseStart: 1, verseEnd: 18, note: 'John — Mary Magdalene sees the risen Lord' },
+    ],
+  },
+  {
+    id: 'pentecost',
+    title: 'Day of Pentecost & Holy Spirit',
+    type: 'bible_story',
+    keywords: ['pentecost', 'holy', 'spirit', 'ghost', 'tongues', 'upper', 'room', 'filled', 'power', 'witnesses', 'comforter', 'rushing', 'mighty'],
+    phrases: ['holy spirit', 'holy ghost', 'day of pentecost', 'filled with the spirit', 'receive power', 'cloven tongues', 'mighty wind'],
+    passages: [
+      { book: 'Acts', chapter: 2, verseStart: 1, verseEnd: 4, note: 'Outpouring of the Holy Spirit at Pentecost' },
+      { book: 'Acts', chapter: 1, verseStart: 8, verseEnd: 8, note: 'Promise of power through the Holy Spirit' },
+    ],
+  },
+  {
+    id: 'damascus-road',
+    title: 'Conversion of Saul / Paul on the Road to Damascus',
+    type: 'bible_story',
+    keywords: ['saul', 'damascus', 'persecutest', 'blind', 'light', 'ananias', 'scales', 'conversion'],
+    phrases: ['road to damascus', 'saul saul why persecutest', 'scales fell from his eyes'],
+    passages: [
+      { book: 'Acts', chapter: 9, verseStart: 3, verseEnd: 6, note: 'A light from heaven shines around Saul near Damascus' },
+      { book: 'Acts', chapter: 9, verseStart: 17, verseEnd: 18, note: 'Ananias lays hands on Saul and he receives sight' },
+    ],
+  },
+  {
+    id: 'armor-of-god',
+    title: 'The Armor of God',
+    type: 'related_teaching',
+    keywords: ['armor', 'armour', 'shield', 'sword', 'helmet', 'breastplate', 'belt', 'righteousness', 'principalities', 'ephesians', 'wrestle'],
+    phrases: ['armor of god', 'armour of god', 'shield of faith', 'sword of the spirit', 'helmet of salvation', 'breastplate of righteousness', 'whole armour'],
+    passages: [
+      { book: 'Ephesians', chapter: 6, verseStart: 10, verseEnd: 18, note: 'Put on the whole armour of God' },
     ],
   },
   {
@@ -102,32 +310,10 @@ export const BIBLICAL_CONCEPTS: ConceptEntry[] = [
     id: 'lords-prayer',
     title: 'The Lord’s Prayer',
     type: 'related_teaching',
-    keywords: ['father', 'hallowed', 'kingdom', 'bread', 'debtors', 'temptation', 'deliver', 'evil'],
+    keywords: ['hallowed', 'kingdom', 'bread', 'debtors', 'temptation', 'deliver', 'trespasses'],
     phrases: ['our father', 'hallowed be thy name', 'daily bread', 'thy kingdom come', 'lead us not into temptation'],
     passages: [
       { book: 'Matthew', chapter: 6, verseStart: 9, verseEnd: 13, note: 'Jesus teaches the disciples how to pray' },
-    ],
-  },
-  {
-    id: 'resurrection',
-    title: 'The Resurrection & Empty Tomb',
-    type: 'bible_story',
-    keywords: ['resurrection', 'risen', 'easter', 'tomb', 'empty', 'grave', 'alive', 'third', 'day'],
-    phrases: ['he is risen', 'empty tomb', 'rose from the dead', 'not here', 'conquered death'],
-    passages: [
-      { book: 'Matthew', chapter: 28, verseStart: 6, verseEnd: 6, note: '"He is not here: for he is risen"' },
-      { book: 'Romans', chapter: 10, verseStart: 9, verseEnd: 9, note: 'Belief in Christ’s resurrection brings salvation' },
-    ],
-  },
-  {
-    id: 'pentecost',
-    title: 'Day of Pentecost & Holy Spirit',
-    type: 'bible_story',
-    keywords: ['pentecost', 'holy', 'spirit', 'ghost', 'tongues', 'upper', 'room', 'filled', 'power', 'witnesses', 'comforter'],
-    phrases: ['holy spirit', 'holy ghost', 'day of pentecost', 'filled with the spirit', 'receive power'],
-    passages: [
-      { book: 'Acts', chapter: 2, verseStart: 1, verseEnd: 4, note: 'Outpouring of the Holy Spirit at Pentecost' },
-      { book: 'Acts', chapter: 1, verseStart: 8, verseEnd: 8, note: 'Promise of power through the Holy Spirit' },
     ],
   },
   {
@@ -147,8 +333,8 @@ export const BIBLICAL_CONCEPTS: ConceptEntry[] = [
     id: 'faith',
     title: 'Faith & Trust in God',
     type: 'related_teaching',
-    keywords: ['faith', 'believe', 'trust', 'confidence', 'unseen', 'hope', 'substance', 'evidence', 'depend'],
-    phrases: ['walk by faith', 'without faith', 'trust in the lord', 'lean not on your own'],
+    keywords: ['faith', 'believe', 'trust', 'confidence', 'unseen', 'substance', 'evidence', 'depend'],
+    phrases: ['walk by faith', 'without faith', 'trust in the lord', 'lean not on your own', 'substance of things hoped for'],
     passages: [
       { book: 'Hebrews', chapter: 11, verseStart: 1, verseEnd: 1, note: 'Definition of biblical faith' },
       { book: 'Hebrews', chapter: 11, verseStart: 6, verseEnd: 6, note: 'Impossible to please God without faith' },
@@ -159,7 +345,7 @@ export const BIBLICAL_CONCEPTS: ConceptEntry[] = [
     id: 'salvation-grace',
     title: 'Salvation & Grace',
     type: 'related_teaching',
-    keywords: ['salvation', 'saved', 'grace', 'gospel', 'eternal', 'redemption', 'gift', 'condemnation', 'sinner', 'cross', 'died'],
+    keywords: ['salvation', 'saved', 'grace', 'gospel', 'eternal', 'redemption', 'gift', 'condemnation', 'sinner', 'cross'],
     phrases: ['saved by grace', 'gift of god', 'eternal life', 'no condemnation', 'born again', 'died for us', 'wages of sin'],
     passages: [
       { book: 'Ephesians', chapter: 2, verseStart: 8, verseEnd: 9, note: 'Saved by grace through faith, the gift of God' },
@@ -172,7 +358,7 @@ export const BIBLICAL_CONCEPTS: ConceptEntry[] = [
     id: 'repentance',
     title: 'Repentance & Renewal',
     type: 'related_teaching',
-    keywords: ['repent', 'repentance', 'turn', 'renew', 'clean', 'heart', 'transform', 'transformed', 'new', 'creature', 'change'],
+    keywords: ['repent', 'repentance', 'renew', 'clean', 'heart', 'transform', 'transformed', 'creature'],
     phrases: ['clean heart', 'new creation', 'new creature', 'renewing of your mind', 'turn from sin'],
     passages: [
       { book: 'Acts', chapter: 2, verseStart: 38, verseEnd: 38, note: 'Call to repent and receive the Holy Spirit' },
@@ -185,7 +371,7 @@ export const BIBLICAL_CONCEPTS: ConceptEntry[] = [
     id: 'prayer',
     title: 'Prayer & Anxiety',
     type: 'related_teaching',
-    keywords: ['pray', 'prayer', 'praying', 'anxious', 'anxiety', 'worry', 'supplication', 'thanksgiving', 'ask', 'wisdom', 'peace'],
+    keywords: ['pray', 'prayer', 'praying', 'anxious', 'anxiety', 'worry', 'supplication', 'thanksgiving', 'wisdom'],
     phrases: ['be anxious for nothing', 'peace of god', 'lack wisdom', 'let him ask of god', 'bring it to god'],
     passages: [
       { book: 'Philippians', chapter: 4, verseStart: 6, verseEnd: 7, note: 'Prayer with thanksgiving and the peace of God' },
@@ -196,7 +382,7 @@ export const BIBLICAL_CONCEPTS: ConceptEntry[] = [
     id: 'love',
     title: 'God’s Love & Charity',
     type: 'related_teaching',
-    keywords: ['love', 'charity', 'kind', 'patient', 'envious', 'greatest', 'compassion', 'beloved', 'separate'],
+    keywords: ['love', 'charity', 'kind', 'patient', 'envious', 'greatest', 'compassion', 'separate'],
     phrases: ['god is love', 'love is patient', 'greatest of these is love', 'separate us from the love', 'charity never faileth'],
     passages: [
       { book: '1 Corinthians', chapter: 13, verseStart: 4, verseEnd: 8, note: 'Description of enduring biblical love' },
@@ -206,41 +392,30 @@ export const BIBLICAL_CONCEPTS: ConceptEntry[] = [
     ],
   },
   {
+    id: 'obedience',
+    title: 'Obedience to God’s Word',
+    type: 'related_teaching',
+    keywords: ['obey', 'obedience', 'doers', 'hearers', 'commandments', 'keep', 'hearken', 'submission'],
+    phrases: ['doers of the word', 'if ye love me', 'keep my commandments', 'obedience is better than sacrifice'],
+    passages: [
+      { book: 'James', chapter: 1, verseStart: 22, verseEnd: 22, note: 'Be doers of the word, not hearers only' },
+      { book: 'John', chapter: 14, verseStart: 15, verseEnd: 15, note: 'If ye love me, keep my commandments' },
+      { book: '1 Samuel', chapter: 15, verseStart: 22, verseEnd: 22, note: 'To obey is better than sacrifice' },
+    ],
+  },
+  {
     id: 'promises-strength',
     title: 'God’s Promises, Comfort & Strength',
     type: 'related_teaching',
-    keywords: ['promise', 'promises', 'strength', 'weary', 'rest', 'comfort', 'refuge', 'shepherd', 'fear', 'courage', 'plans', 'hope', 'future', 'help', 'supply', 'needs'],
-    phrases: ['renew their strength', 'mount up with wings', 'heavy laden', 'give you rest', 'all things work together', 'do all things through christ', 'thoughts of peace', 'supply all your need', 'fear not', 'if god be for us'],
+    keywords: ['promise', 'promises', 'strength', 'weary', 'rest', 'comfort', 'refuge', 'shepherd', 'courage', 'plans', 'future', 'supply'],
+    phrases: ['renew their strength', 'mount up with wings', 'heavy laden', 'give you rest', 'all things work together', 'do all things through christ', 'thoughts of peace', 'supply all your need', 'fear not', 'if god be for us', 'lord is my shepherd'],
     passages: [
       { book: 'Isaiah', chapter: 40, verseStart: 31, verseEnd: 31, note: 'Renewed strength waiting on the LORD' },
       { book: 'Romans', chapter: 8, verseStart: 28, verseEnd: 28, note: 'All things work together for good' },
       { book: 'Philippians', chapter: 4, verseStart: 13, verseEnd: 13, note: 'Strength through Christ' },
       { book: 'Jeremiah', chapter: 29, verseStart: 11, verseEnd: 11, note: 'Plans of peace and hope' },
       { book: 'Matthew', chapter: 11, verseStart: 28, verseEnd: 30, note: 'Rest for the weary and heavy laden' },
-      { book: 'Joshua', chapter: 1, verseStart: 9, verseEnd: 9, note: 'Be strong and courageous' },
-    ],
-  },
-  {
-    id: 'spiritual-warfare',
-    title: 'Armor of God & Fruit of the Spirit',
-    type: 'related_teaching',
-    keywords: ['armor', 'armour', 'devil', 'enemy', 'warfare', 'stand', 'fruit', 'joy', 'gentleness', 'goodness', 'meekness', 'temperance', 'self-control', 'obedience'],
-    phrases: ['armor of god', 'whole armour', 'fruit of the spirit', 'obey', 'abide in me'],
-    passages: [
-      { book: 'Ephesians', chapter: 6, verseStart: 11, verseEnd: 11, note: 'Put on the whole armor of God' },
-      { book: 'Galatians', chapter: 5, verseStart: 22, verseEnd: 23, note: 'Fruit of the Spirit' },
-      { book: 'John', chapter: 15, verseStart: 5, verseEnd: 5, note: 'Abiding in Christ the vine' },
-    ],
-  },
-  {
-    id: 'heaven-healing',
-    title: 'Healing & Eternal Hope',
-    type: 'related_teaching',
-    keywords: ['healing', 'healed', 'stripes', 'wounded', 'tears', 'heaven', 'eternity', 'pain', 'sorrow', 'crying'],
-    phrases: ['by his stripes', 'wipe away all tears', 'no more death', 'no more pain'],
-    passages: [
-      { book: 'Revelation', chapter: 21, verseStart: 4, verseEnd: 4, note: 'God wipes away every tear — eternal hope' },
-      { book: 'Isaiah', chapter: 53, verseStart: 5, verseEnd: 5, note: 'Wounded for our transgressions; healed by His stripes' },
+      { book: 'Psalms', chapter: 23, verseStart: 1, verseEnd: 6, note: 'The LORD is my shepherd' },
     ],
   },
 ];
