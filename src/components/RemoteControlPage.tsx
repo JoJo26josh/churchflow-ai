@@ -488,6 +488,32 @@ export const RemoteControlPage: React.FC = () => {
             </p>
           </div>
 
+          {/* Primary PROJECTOR action button (opens/activates actual Main Congregation Display on laptop/HDMI) */}
+          <button
+            type="button"
+            disabled={conn !== 'connected'}
+            onClick={() => sendCommand({ type: 'open-projector' })}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-accent-blue to-purple-600 py-3 text-sm font-bold tracking-wide text-white shadow-lg hover:brightness-110 active:scale-[0.99] transition disabled:opacity-40"
+          >
+            <MonitorPlay className="h-4 w-4" />
+            PROJECTOR
+          </button>
+
+          {sync?.projectorStatus?.message && (
+            <p
+              role="status"
+              className={`rounded-lg border px-2.5 py-1.5 text-[11px] leading-snug ${
+                sync.projectorStatus.level === 'error'
+                  ? 'border-red-500/40 bg-red-500/10 text-red-200'
+                  : sync.projectorStatus.level === 'warning'
+                    ? 'border-amber-400/40 bg-amber-500/10 text-amber-200'
+                    : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+              }`}
+            >
+              {sync.projectorStatus.message}
+            </p>
+          )}
+
           {/* Projection ON/OFF & Screen ON/OFF */}
           <div className="grid grid-cols-2 gap-2">
             <button

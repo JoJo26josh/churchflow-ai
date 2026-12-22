@@ -239,6 +239,11 @@ export const LiveDashboard: React.FC = () => {
   const cloudHostRef = useRef<CloudRemoteHost | null>(null);
   const remoteSearchResultsRef = useRef<BibleVerse[]>([]);
   const remoteSearchQueryRef = useRef<string>('');
+  const [projectorStatus, setProjectorStatus] = useState<
+    { message: string; level: 'ok' | 'warning' | 'error'; updatedAt: number } | undefined
+  >(undefined);
+  const projectorStatusRef = useRef(projectorStatus);
+  projectorStatusRef.current = projectorStatus;
 
   // Outputs, Stage Display (isolated channel) & NDI runtime status
   const [showOutputsModal, setShowOutputsModal] = useState(false);
@@ -1340,6 +1345,7 @@ export const LiveDashboard: React.FC = () => {
       activeTopic,
       operatorMode: prefsRef.current.operatorMode,
       favorites: favoritesRef.current.map((f) => f.id),
+      projectorStatus: projectorStatusRef.current,
       updatedAt: Date.now(),
     };
   }, [staged]);
@@ -1486,6 +1492,7 @@ export const LiveDashboard: React.FC = () => {
     activeTopics,
     favorites,
     detectionStatuses,
+    projectorStatus,
   ]);
 
   const executeRemoteCommand = useCallback(
@@ -1601,6 +1608,83 @@ export const LiveDashboard: React.FC = () => {
       }
       if (cmd.type === 'request-state') {
         pushRemoteSyncSnapshot();
+        return;
+      }
+      if (cmd.type === 'open-projector') {
+        const congOut =
+          outputsRef.current.find((o) => o.mode === 'congregation') ||
+          outputsRef.current.find((o) => o.mode !== 'stage' && o.type !== 'stage' && o.type !== 'ndi') || {
+            id: 'main-projector',
+            name: 'Main Congregation Projector',
+            type: 'congregation' as const,
+            mode: 'congregation' as const,
+            displayId: null,
+            enabled: true,
+            sizeMode: 'ratio' as const,
+            width: 16,
+            height: 9,
+            orientation: 'landscape' as const,
+            fitMode: 'contain' as const,
+            autoScale: true,
+            scaleMultiplier: 1,
+            alwaysOnTop: true,
+            fullscreen: true,
+          };
+
+        // Preserve current scripture & settings; show immediately on Projection ON
+        const currentScr = liveStateRef.current.scripture || staged;
+        if (currentScr) {
+          await pushLiveScripture(currentScr, { projectionOn: true, screenOn: true, live: true, blanked: false });
+        }
+
+        if (window.churchflowDesktop?.openOutput) {
+          const allDisplays = await window.churchflowDesktop.getDisplays().catch(() => []);
+          const externalDisp =
+            (congOut.displayId !== null && allDisplays.find((d) => d.id === congOut.displayId)) ||
+            allDisplays.find((d) => !d.isPrimary) ||
+            null;
+          const target = externalDisp || allDisplays[0] || null;
+          await window.churchflowDesktop.openOutput({
+            outputId: congOut.id,
+            displayId: target?.id ?? congOut.displayId,
+            route: 'output',
+            fullscreen: true,
+            alwaysOnTop: true,
+            forceFullscreenPrimary: false,
+            name: `ChurchFlow AI — ${congOut.name}`,
+          });
+          if (!externalDisp) {
+            const msg = 'No external HDMI projector detected — opened Main Congregation Display on primary monitor.';
+            setProjectorStatus({ message: msg, level: 'warning', updatedAt: Date.now() });
+            notify(msg, 'info');
+          } else {
+            const msg = `${congOut.name} active on ${externalDisp.label || `Display ${externalDisp.id}`} (Fullscreen, Always on Top).`;
+            setProjectorStatus({ message: msg, level: 'ok', updatedAt: Date.now() });
+            notify(msg, 'success');
+          }
+          return;
+        }
+
+        // Browser fallback: opens/reuses the SAME named congregation output window (never duplicates, never opens Stage)
+        const base = `${window.location.origin}${window.location.pathname}`;
+        const targetUrl = `${base}#/output?outputId=${encodeURIComponent(congOut.id)}`;
+        const win = window.open(
+          targetUrl,
+          `churchflow_out_${congOut.id}`,
+          'popup=yes,width=1280,height=720,menubar=no,toolbar=no,location=no,status=no'
+        );
+        if (!win) {
+          const msg = 'Laptop browser blocked the projector popup. Click Projector once on the laptop, or use the Desktop app for automatic HDMI fullscreen.';
+          setProjectorStatus({ message: msg, level: 'warning', updatedAt: Date.now() });
+          notify(msg, 'info');
+        } else {
+          win.focus();
+          const msg = currentScr
+            ? `${congOut.name} activated with ${currentScr.reference}. (Use the Desktop app for automatic borderless HDMI fullscreen & taskbar hiding.)`
+            : `${congOut.name} opened in standby (no scripture selected yet).`;
+          setProjectorStatus({ message: msg, level: 'ok', updatedAt: Date.now() });
+          notify(`Remote activated ${congOut.name}.`, 'success');
+        }
         return;
       }
       if (cmd.type === 'projection-on') {

@@ -328,6 +328,11 @@ export interface RemoteSyncSnapshot {
   activeTopic?: string;
   operatorMode?: OperatorMode;
   favorites?: string[];
+  projectorStatus?: {
+    message: string;
+    level: 'ok' | 'warning' | 'error';
+    updatedAt: number;
+  };
   updatedAt: number;
 }
 
@@ -339,6 +344,7 @@ export type RemoteCommandType =
   | 'prev-verse'
   | 'next-chapter'
   | 'prev-chapter'
+  | 'open-projector'
   | 'projection-on'
   | 'projection-off'
   | 'screen-on'
