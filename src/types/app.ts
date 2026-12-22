@@ -200,6 +200,9 @@ export interface RemoteDeviceInfo {
 
 export interface RemoteHostInfo {
   hostSupported: boolean;
+  mode?: 'local-lan' | 'cloud-p2p';
+  cloudRoomId?: string;
+  statusMessage?: string;
   enabled: boolean;
   port: number;
   lanUrls: string[];

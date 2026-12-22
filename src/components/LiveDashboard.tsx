@@ -120,6 +120,7 @@ import { useToast } from '../context/ToastContext';
 import { loadFavorites, makeFavoriteId, toggleFavorite } from '../services/favoritesStore';
 import { recordDiagnostic } from '../services/diagnostics';
 import { correctBibleTranscript } from '../engines/bibleSpeechCorrector';
+import { CloudRemoteHost } from '../engines/cloudRemoteHost';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -231,6 +232,7 @@ export const LiveDashboard: React.FC = () => {
   const [remoteClients, setRemoteClients] = useState(0);
   const [remoteDevices, setRemoteDevices] = useState<RemoteDeviceInfo[]>([]);
   const remoteWsRef = useRef<WebSocket | null>(null);
+  const cloudHostRef = useRef<CloudRemoteHost | null>(null);
   const remoteSearchResultsRef = useRef<BibleVerse[]>([]);
   const remoteSearchQueryRef = useRef<string>('');
 
@@ -1194,59 +1196,83 @@ export const LiveDashboard: React.FC = () => {
     fetchNdiStatus();
   }, [fetchNdiStatus]);
 
-  // Helper to broadcast fresh host state to all paired phone/iPad remotes
-  const pushRemoteSyncSnapshot = useCallback(() => {
-    const ws = remoteWsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  // Helper to broadcast fresh host state to all paired phone/iPad remotes (local LAN WS + Cloud P2P WebRTC)
+  const buildRemoteSyncSnapshot = useCallback(() => {
     const projOn = liveStateRef.current.projectionOn ?? liveStateRef.current.isLive;
     const scrOn = liveStateRef.current.screenOn ?? !liveStateRef.current.isBlanked;
-    ws.send(
-      JSON.stringify({
-        type: 'sync-state',
-        state: {
-          translation: prefsRef.current.defaultTranslation,
-          selected: staged,
-          displayed: liveStateRef.current.scripture,
-          projectionOn: projOn,
-          screenOn: scrOn,
-          books: BIBLE_BOOKS.map((b) => b.name),
-          searchQuery: remoteSearchQueryRef.current,
-          searchResults: remoteSearchResultsRef.current.slice(0, 12),
-          stageNotes: stageStateRef.current.notes.slice(0, 12),
-          updatedAt: Date.now(),
-        },
-      })
-    );
+    return {
+      translation: prefsRef.current.defaultTranslation,
+      selected: staged,
+      displayed: liveStateRef.current.scripture,
+      projectionOn: projOn,
+      screenOn: scrOn,
+      books: BIBLE_BOOKS.map((b) => b.name),
+      searchQuery: remoteSearchQueryRef.current,
+      searchResults: remoteSearchResultsRef.current.slice(0, 12),
+      stageNotes: stageStateRef.current.notes.slice(0, 12),
+      updatedAt: Date.now(),
+    };
   }, [staged]);
 
-  // Load real LAN remote info when app boots (honestly reports unsupported on static browser-only cloud)
+  const buildRemoteSyncSnapshotRef = useRef(buildRemoteSyncSnapshot);
+  buildRemoteSyncSnapshotRef.current = buildRemoteSyncSnapshot;
+
+  const ensureCloudHost = useCallback(() => {
+    if (!cloudHostRef.current) {
+      cloudHostRef.current = new CloudRemoteHost({
+        onCommand: (cmd) => {
+          execRemoteRef.current?.(cmd);
+        },
+        onStatusChange: (info) => {
+          setRemoteInfo(info);
+          setRemoteClients(info.connectedClients || 0);
+          setRemoteDevices(info.devices || []);
+        },
+        getSnapshot: () => buildRemoteSyncSnapshotRef.current(),
+      });
+    }
+    return cloudHostRef.current;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cloudHostRef.current?.destroy();
+      cloudHostRef.current = null;
+    };
+  }, []);
+
+  const pushRemoteSyncSnapshot = useCallback(() => {
+    const snap = buildRemoteSyncSnapshot();
+    const ws = remoteWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'sync-state', state: snap }));
+    }
+    cloudHostRef.current?.broadcastState(snap);
+  }, [buildRemoteSyncSnapshot]);
+
+  // Load real LAN remote info when app boots; automatically fall back to Cloud P2P WebRTC on static Vercel hosting
   const fetchRemoteInfo = useCallback(async () => {
     setRemoteLoading(true);
     try {
       const r = await fetch('/api/remote/info');
       if (!r.ok) throw new Error('no-local-host');
+      const ct = r.headers.get('content-type') || '';
+      if (!ct.includes('application/json')) throw new Error('no-local-host');
       const data = (await r.json()) as RemoteHostInfo;
-      setRemoteInfo(data);
+      if (!data.hostSupported) throw new Error('cloud-static');
+      setRemoteInfo({ ...data, mode: 'local-lan' });
       setRemoteClients(data.connectedClients || 0);
       setRemoteDevices(data.devices || []);
     } catch {
-      setRemoteInfo({
-        hostSupported: false,
-        enabled: false,
-        port: 0,
-        lanUrls: [],
-        primaryUrl: '',
-        qrDataUrl: '',
-        pairingCode: '',
-        passwordEnabled: false,
-        expiresAt: null,
-        connectedClients: 0,
-        devices: [],
-      });
+      const host = ensureCloudHost();
+      const info = host.getInfo();
+      setRemoteInfo(info);
+      setRemoteClients(info.connectedClients || 0);
+      setRemoteDevices(info.devices || []);
     } finally {
       setRemoteLoading(false);
     }
-  }, []);
+  }, [ensureCloudHost]);
 
   useEffect(() => {
     fetchRemoteInfo();
@@ -1263,6 +1289,36 @@ export const LiveDashboard: React.FC = () => {
     }) => {
       setRemoteLoading(true);
       try {
+        if (remoteInfo?.mode === 'cloud-p2p') {
+          const host = ensureCloudHost();
+          let data: RemoteHostInfo = host.getInfo();
+          if (payload.enabled === true) data = await host.enable();
+          if (payload.enabled === false) data = host.disable();
+          if (payload.regenerateCode) {
+            data = await host.regenerateCode();
+            notify('Generated fresh pairing code & QR.', 'success');
+          }
+          if (payload.password) {
+            data = await host.setPassword(payload.password);
+            notify('Host password enabled — devices must reconnect.', 'success');
+          }
+          if (payload.clearPassword) {
+            data = await host.clearPassword();
+            notify('Host password disabled.', 'info');
+          }
+          if (payload.disconnectAll) {
+            data = host.disconnectAll();
+            notify('Disconnected all remote devices.', 'info');
+          }
+          if (payload.revoke) {
+            data = await host.revokeAccess();
+            notify('Revoked remote access and rotated room ID & code.', 'info');
+          }
+          setRemoteInfo(data);
+          setRemoteClients(data.connectedClients || 0);
+          setRemoteDevices(data.devices || []);
+          return;
+        }
         const r = await fetch('/api/remote/toggle', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1270,7 +1326,7 @@ export const LiveDashboard: React.FC = () => {
         });
         if (!r.ok) throw new Error('Could not update remote host');
         const data = (await r.json()) as RemoteHostInfo;
-        setRemoteInfo(data);
+        setRemoteInfo({ ...data, mode: 'local-lan' });
         setRemoteClients(data.connectedClients || 0);
         setRemoteDevices(data.devices || []);
         if (payload.regenerateCode) notify('Generated fresh pairing code & QR.', 'success');
@@ -1284,7 +1340,7 @@ export const LiveDashboard: React.FC = () => {
         setRemoteLoading(false);
       }
     },
-    [notify]
+    [ensureCloudHost, notify, remoteInfo?.mode]
   );
 
   useEffect(() => {
@@ -1403,10 +1459,29 @@ export const LiveDashboard: React.FC = () => {
         return;
       }
       if (cmd.type === 'select-verse' || cmd.type === 'display-scripture') {
-        const book = String(cmd.book || '');
-        const ch = Number(cmd.chapter || 1);
-        const vs = Number(cmd.verseStart || 1);
-        const ve = Number(cmd.verseEnd || vs);
+        let book = String(cmd.book || '');
+        let ch = Number(cmd.chapter || 1);
+        let vs = Number(cmd.verseStart || 1);
+        let ve = Number(cmd.verseEnd || vs);
+        if (!book && cmd.query) {
+          const qStr = String(cmd.query).trim();
+          const parsed = parseBibleReference(qStr);
+          if (parsed) {
+            const nums = parsed.verseSpec.split('-').map((n) => parseInt(n.trim(), 10));
+            book = parsed.book;
+            ch = parsed.chapter;
+            vs = nums[0] || 1;
+            ve = nums[1] || vs;
+          } else {
+            const hits = await searchBibleVerses(code, qStr, undefined, 1);
+            if (hits[0]) {
+              book = hits[0].book;
+              ch = hits[0].chapter;
+              vs = hits[0].verse;
+              ve = hits[0].verse;
+            }
+          }
+        }
         if (!book) {
           if (cmd.type === 'display-scripture' && staged) {
             await pushLiveScripture(staged, {
@@ -1444,7 +1519,7 @@ export const LiveDashboard: React.FC = () => {
   execRemoteRef.current = executeRemoteCommand;
 
   useEffect(() => {
-    if (!remoteInfo?.hostSupported || !remoteInfo.enabled) {
+    if (!remoteInfo?.hostSupported || !remoteInfo.enabled || remoteInfo.mode === 'cloud-p2p') {
       remoteWsRef.current?.close();
       remoteWsRef.current = null;
       return;

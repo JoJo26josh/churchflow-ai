@@ -137,13 +137,21 @@ export const RemoteHostModal: React.FC<RemoteHostModalProps> = ({
                     <WifiOff className="h-4 w-4 text-slate-500" />
                   )}
                   <div>
-                    <div className="text-xs font-semibold text-white">
-                      {info.enabled ? 'Remote Host Active' : 'Remote Host Disabled'}
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-white">
+                      <span>{info.enabled ? 'Remote Host Active' : 'Remote Host Disabled'}</span>
+                      {info.mode === 'cloud-p2p' && (
+                        <span className="rounded border border-sky-400/45 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold uppercase text-sky-200">
+                          Cloud P2P · Direct WebRTC
+                        </span>
+                      )}
                     </div>
                     <div className="font-mono text-[10.5px] text-slate-400">
                       {info.connectedClients} device{info.connectedClients === 1 ? '' : 's'} connected
                       {expiryLabel ? ` · expires ${expiryLabel}` : ''}
                     </div>
+                    {info.statusMessage && (
+                      <div className="mt-0.5 text-[10.5px] text-sky-200/90">{info.statusMessage}</div>
+                    )}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -224,7 +232,11 @@ export const RemoteHostModal: React.FC<RemoteHostModalProps> = ({
 
                       <div className="space-y-1.5">
                         <span className="block font-mono text-[10px] uppercase tracking-wider text-slate-400">
-                          {info.lanUrls.length > 0 ? 'Local Wi-Fi Address(es)' : 'No External Wi-Fi IP Detected'}
+                          {info.mode === 'cloud-p2p'
+                            ? 'Direct Remote Control Link (No npm start needed)'
+                            : info.lanUrls.length > 0
+                              ? 'Local Wi-Fi Address(es)'
+                              : 'No External Wi-Fi IP Detected'}
                         </span>
                         {(info.lanUrls.length > 0 ? info.lanUrls : [info.primaryUrl]).map((u) => (
                           <div
@@ -241,6 +253,11 @@ export const RemoteHostModal: React.FC<RemoteHostModalProps> = ({
                             </button>
                           </div>
                         ))}
+                        {info.mode === 'cloud-p2p' && (
+                          <p className="text-[10.5px] leading-snug text-slate-400">
+                            Uses encrypted peer-to-peer WebRTC directly between phone/iPad and this browser tab (public signaling for handshake only). For offline church Wi-Fi without internet, run <code className="text-indigo-300">npm start</code> locally.
+                          </p>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -350,7 +367,11 @@ export const RemoteHostModal: React.FC<RemoteHostModalProps> = ({
                   How to Connect (Zero App Install)
                 </div>
                 <ol className="list-decimal pl-4 space-y-1 leading-relaxed">
-                  <li>Connect your phone or iPad to the <strong>same Wi-Fi network</strong> as this laptop.</li>
+                  {info.mode === 'cloud-p2p' ? (
+                    <li>On any phone or iPad with internet (Wi-Fi or cellular — <strong>no npm start needed</strong>), open your camera app.</li>
+                  ) : (
+                    <li>Connect your phone or iPad to the <strong>same Wi-Fi network</strong> as this laptop.</li>
+                  )}
                   <li>Scan the QR code to open the remote controller directly in Safari or Chrome.</li>
                   <li>Enter the optional password if enabled above — pairing codes expire automatically and Revoke disconnects all devices immediately.</li>
                 </ol>

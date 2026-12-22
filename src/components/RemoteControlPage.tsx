@@ -12,25 +12,38 @@ import {
   Tv,
   WifiOff,
 } from 'lucide-react';
+import Peer, { type DataConnection } from 'peerjs';
 import { BIBLE_BOOKS, getReferenceSuggestions, tryExpandBookPrefix } from '../lib/bibleData';
 import type { RemoteCommand, RemoteSyncSnapshot } from '../types/app';
 import { Logo } from './Logo';
 
-// Mobile-first Phone / iPad Remote Control interface (/#/remote?token=XXXXXX).
-// Connects directly to the laptop's local WebSocket relay (/ws/remote) so the laptop
-// remains the single host driving the projector. Never runs standalone fake Bible state.
+// Mobile-first Phone / iPad Remote Control interface.
+// Supports TWO real transports transparently:
+// 1) Local Wi-Fi WebSocket (/ws/remote?token=XXXXXX) when laptop runs `npm start`
+// 2) Cloud Peer-to-Peer WebRTC DataChannel (/#/remote?cloud=ROOM&token=XXXXXX) directly on Vercel / static hosts
+// No app installation required on Android Chrome, iPhone Safari, or iPad Safari.
 
 type ConnState = 'connecting' | 'connected' | 'reconnecting' | 'unauthorized' | 'password-required' | 'expired' | 'disabled' | 'disconnected';
 
-function getInitialToken(): string {
+function getInitialParam(key: string): string {
   try {
     const hash = window.location.hash || '';
     const qIdx = hash.indexOf('?');
     if (qIdx !== -1) {
       const params = new URLSearchParams(hash.slice(qIdx + 1));
-      const t = params.get('token');
-      if (t) return t.toUpperCase().trim();
+      const v = params.get(key);
+      if (v) return v.trim();
     }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+function getInitialToken(): string {
+  const fromUrl = getInitialParam('token');
+  if (fromUrl) return fromUrl.toUpperCase();
+  try {
     const saved = localStorage.getItem('cf_remote_token');
     if (saved) return saved.toUpperCase().trim();
   } catch {
@@ -39,7 +52,27 @@ function getInitialToken(): string {
   return '';
 }
 
+function getInitialCloudRoom(): string {
+  const fromUrl = getInitialParam('cloud');
+  if (fromUrl) return fromUrl;
+  try {
+    return localStorage.getItem('cf_remote_cloud') || '';
+  } catch {
+    return '';
+  }
+}
+
+function getFriendlyDeviceLabel(): string {
+  const ua = navigator.userAgent || '';
+  if (/iPad/i.test(ua)) return 'iPad Safari';
+  if (/iPhone/i.test(ua)) return 'iPhone Safari';
+  if (/Android/i.test(ua)) return 'Android Chrome';
+  return 'Remote Browser';
+}
+
 export const RemoteControlPage: React.FC = () => {
+  const [cloudRoom, setCloudRoom] = useState<string>(getInitialCloudRoom);
+  const [cloudRoomInput, setCloudRoomInput] = useState<string>(getInitialCloudRoom);
   const [token, setToken] = useState<string>(getInitialToken);
   const [tokenInput, setTokenInput] = useState<string>(getInitialToken);
   const [password, setPassword] = useState<string>('');
@@ -56,26 +89,31 @@ export const RemoteControlPage: React.FC = () => {
   const [verse, setVerse] = useState(1);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const peerRef = useRef<Peer | null>(null);
+  const dataConnRef = useRef<DataConnection | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const activeRef = useRef(true);
   const retryCountRef = useRef(0);
 
   const sendCommand = useCallback((cmd: Omit<RemoteCommand, 'cmdId'>) => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) {
-      setStatusMsg('Not connected to laptop host.');
-      return;
-    }
     const payload: RemoteCommand = {
       ...cmd,
       cmdId: `rc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     };
-    ws.send(JSON.stringify({ type: 'command', command: payload }));
+    const dc = dataConnRef.current;
+    if (dc && dc.open) {
+      dc.send({ type: 'command', command: payload });
+      return;
+    }
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'command', command: payload }));
+      return;
+    }
+    setStatusMsg('Not connected to laptop host.');
   }, []);
 
-  const connect = useCallback((pairingToken: string, pwd = '') => {
-    const clean = pairingToken.trim().toUpperCase();
-    if (!clean) return;
+  const teardownTransports = useCallback(() => {
     if (reconnectTimerRef.current) {
       window.clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
@@ -89,91 +127,225 @@ export const RemoteControlPage: React.FC = () => {
       }
       wsRef.current = null;
     }
-
-    const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const pwdPart = pwd ? `&password=${encodeURIComponent(pwd)}` : '';
-    const wsUrl = `${proto}://${window.location.host}/ws/remote?role=remote&token=${encodeURIComponent(clean)}${pwdPart}`;
-    setConn(retryCountRef.current > 0 ? 'reconnecting' : 'connecting');
-    setStatusMsg('');
-
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      if (!activeRef.current) return;
-      retryCountRef.current = 0;
-      setConn('connected');
+    if (dataConnRef.current) {
       try {
-        localStorage.setItem('cf_remote_token', clean);
+        dataConnRef.current.close();
       } catch {
         // ignore
       }
-      ws.send(JSON.stringify({ type: 'command', command: { cmdId: `sync-${Date.now()}`, type: 'request-state' } }));
-    };
-
-    ws.onmessage = (ev) => {
+      dataConnRef.current = null;
+    }
+    if (peerRef.current) {
       try {
-        const msg = JSON.parse(String(ev.data));
-        if (msg?.type === 'sync-state' && msg.state) {
-          const st = msg.state as RemoteSyncSnapshot;
-          setSync(st);
-          if (st.selected) {
-            setBook(st.selected.book);
-            setChapter(st.selected.chapter);
-            setVerse(st.selected.verseStart);
-          }
-        }
+        peerRef.current.destroy();
       } catch {
         // ignore
       }
-    };
-
-    ws.onclose = (ev) => {
-      if (!activeRef.current) return;
-      if (ev.code === 4001) {
-        setConn('unauthorized');
-        setStatusMsg('Invalid pairing code. Check the laptop Remote Control screen.');
-        return;
-      }
-      if (ev.code === 4003) {
-        setConn('disabled');
-        setStatusMsg('Remote Host Mode is disabled on the laptop.');
-        return;
-      }
-      if (ev.code === 4004) {
-        setConn('expired');
-        setStatusMsg('Pairing session expired. Scan the fresh QR code on the laptop.');
-        return;
-      }
-      if (ev.code === 4005) {
-        setConn('disconnected');
-        setStatusMsg('Disconnected by host operator.');
-        return;
-      }
-      if (ev.code === 4006) {
-        setConn('password-required');
-        setStatusMsg(pwd ? 'Incorrect host password. Try again.' : 'This laptop requires a host password.');
-        return;
-      }
-      setConn('reconnecting');
-      const delay = Math.min(8000, 1000 * Math.pow(1.5, retryCountRef.current));
-      retryCountRef.current += 1;
-      reconnectTimerRef.current = window.setTimeout(() => connect(clean, pwd), delay);
-    };
+      peerRef.current = null;
+    }
   }, []);
+
+  const applySyncSnapshot = useCallback((st: RemoteSyncSnapshot) => {
+    setSync(st);
+    if (st.selected) {
+      setBook(st.selected.book);
+      setChapter(st.selected.chapter);
+      setVerse(st.selected.verseStart);
+    }
+  }, []);
+
+  const connectCloud = useCallback(
+    (roomId: string, pairingToken: string, pwd = '') => {
+      const cleanRoom = roomId.trim();
+      const cleanTok = pairingToken.trim().toUpperCase();
+      if (!cleanRoom || !cleanTok) return;
+      teardownTransports();
+      setConn(retryCountRef.current > 0 ? 'reconnecting' : 'connecting');
+      setStatusMsg('');
+
+      const peer = new Peer({
+        debug: 0,
+        config: {
+          iceServers: [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' },
+          ],
+        },
+      });
+      peerRef.current = peer;
+      let rejected = false;
+
+      peer.on('open', () => {
+        if (!activeRef.current || peerRef.current !== peer) return;
+        const dc = peer.connect(cleanRoom, { reliable: true });
+        dataConnRef.current = dc;
+
+        dc.on('open', () => {
+          if (!activeRef.current || dataConnRef.current !== dc) return;
+          dc.send({
+            type: 'auth',
+            token: cleanTok,
+            password: pwd,
+            deviceLabel: getFriendlyDeviceLabel(),
+          });
+        });
+
+        dc.on('data', (raw) => {
+          let msg: Record<string, unknown> | null = null;
+          try {
+            msg = typeof raw === 'string' ? JSON.parse(raw) : (raw as Record<string, unknown>);
+          } catch {
+            return;
+          }
+          if (!msg || typeof msg.type !== 'string') return;
+          if (msg.type === 'auth-ok') {
+            retryCountRef.current = 0;
+            setConn('connected');
+            setStatusMsg('');
+            try {
+              localStorage.setItem('cf_remote_token', cleanTok);
+              localStorage.setItem('cf_remote_cloud', cleanRoom);
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          if (msg.type === 'auth-error') {
+            rejected = true;
+            const code = Number(msg.code || 4001);
+            const text = String(msg.message || '');
+            if (code === 4001) {
+              setConn('unauthorized');
+              setStatusMsg(text || 'Invalid pairing code.');
+            } else if (code === 4003) {
+              setConn('disabled');
+              setStatusMsg(text || 'Remote Host Mode is disabled on the laptop.');
+            } else if (code === 4004) {
+              setConn('expired');
+              setStatusMsg(text || 'Pairing session expired.');
+            } else if (code === 4005) {
+              setConn('disconnected');
+              setStatusMsg(text || 'Disconnected by host operator.');
+            } else if (code === 4006) {
+              setConn('password-required');
+              setStatusMsg(text || 'Host password required.');
+            } else {
+              setConn('disconnected');
+              setStatusMsg(text || 'Connection rejected.');
+            }
+            return;
+          }
+          if (msg.type === 'sync-state' && msg.state) {
+            applySyncSnapshot(msg.state as RemoteSyncSnapshot);
+          }
+        });
+
+        dc.on('close', () => {
+          if (!activeRef.current || rejected || dataConnRef.current !== dc) return;
+          setConn('reconnecting');
+          const delay = Math.min(8000, 1200 * Math.pow(1.5, retryCountRef.current));
+          retryCountRef.current += 1;
+          reconnectTimerRef.current = window.setTimeout(() => connectCloud(cleanRoom, cleanTok, pwd), delay);
+        });
+      });
+
+      peer.on('error', (err) => {
+        if (!activeRef.current || rejected || peerRef.current !== peer) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setConn('disconnected');
+        setStatusMsg(`Could not reach laptop host (${msg}). Confirm the laptop has Remote Control ON.`);
+      });
+    },
+    [applySyncSnapshot, teardownTransports]
+  );
+
+  const connect = useCallback(
+    (pairingToken: string, pwd = '', targetRoom = cloudRoom) => {
+      const clean = pairingToken.trim().toUpperCase();
+      if (!clean) return;
+      if (targetRoom.trim()) {
+        connectCloud(targetRoom.trim(), clean, pwd);
+        return;
+      }
+      teardownTransports();
+
+      const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+      const pwdPart = pwd ? `&password=${encodeURIComponent(pwd)}` : '';
+      const wsUrl = `${proto}://${window.location.host}/ws/remote?role=remote&token=${encodeURIComponent(clean)}${pwdPart}`;
+      setConn(retryCountRef.current > 0 ? 'reconnecting' : 'connecting');
+      setStatusMsg('');
+
+      const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        if (!activeRef.current) return;
+        retryCountRef.current = 0;
+        setConn('connected');
+        try {
+          localStorage.setItem('cf_remote_token', clean);
+          localStorage.removeItem('cf_remote_cloud');
+        } catch {
+          // ignore
+        }
+        ws.send(JSON.stringify({ type: 'command', command: { cmdId: `sync-${Date.now()}`, type: 'request-state' } }));
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data));
+          if (msg?.type === 'sync-state' && msg.state) {
+            applySyncSnapshot(msg.state as RemoteSyncSnapshot);
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      ws.onclose = (ev) => {
+        if (!activeRef.current) return;
+        if (ev.code === 4001) {
+          setConn('unauthorized');
+          setStatusMsg('Invalid pairing code. Check the laptop Remote Control screen.');
+          return;
+        }
+        if (ev.code === 4003) {
+          setConn('disabled');
+          setStatusMsg('Remote Host Mode is disabled on the laptop.');
+          return;
+        }
+        if (ev.code === 4004) {
+          setConn('expired');
+          setStatusMsg('Pairing session expired. Scan the fresh QR code on the laptop.');
+          return;
+        }
+        if (ev.code === 4005) {
+          setConn('disconnected');
+          setStatusMsg('Disconnected by host operator.');
+          return;
+        }
+        if (ev.code === 4006) {
+          setConn('password-required');
+          setStatusMsg(pwd ? 'Incorrect host password. Try again.' : 'This laptop requires a host password.');
+          return;
+        }
+        setConn('reconnecting');
+        const delay = Math.min(8000, 1000 * Math.pow(1.5, retryCountRef.current));
+        retryCountRef.current += 1;
+        reconnectTimerRef.current = window.setTimeout(() => connect(clean, pwd, targetRoom), delay);
+      };
+    },
+    [applySyncSnapshot, cloudRoom, connectCloud, teardownTransports]
+  );
 
   useEffect(() => {
     activeRef.current = true;
-    if (token) connect(token, password);
+    if (token) connect(token, password, cloudRoom);
     return () => {
       activeRef.current = false;
-      if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
-      if (wsRef.current) {
-        wsRef.current.onclose = null;
-        wsRef.current.close();
-      }
+      teardownTransports();
     };
-  }, [token, password, connect]);
+  }, [token, password, cloudRoom, connect, teardownTransports]);
 
   const handleQueryChange = (val: string) => {
     if (val.endsWith(' ')) {
@@ -229,18 +401,26 @@ export const RemoteControlPage: React.FC = () => {
             onSubmit={(e) => {
               e.preventDefault();
               retryCountRef.current = 0;
+              const nextRoom = cloudRoomInput.trim();
               const nextTok = tokenInput.trim().toUpperCase();
+              setCloudRoom(nextRoom);
               setToken(nextTok);
               setPassword(passwordInput);
-              connect(nextTok, passwordInput);
+              connect(nextTok, passwordInput, nextRoom);
             }}
             className="rounded-2xl border border-charcoal-750 bg-charcoal-900 p-4 space-y-3"
           >
             <h1 className="text-sm font-semibold text-white">Pair with Laptop Host</h1>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Enter the 6-character pairing code shown in <strong>ChurchFlow AI → Remote</strong> on the host laptop (same Wi-Fi network). No app install needed.
+              Scan the QR code in <strong>ChurchFlow AI → Remote</strong> on the host laptop, or enter the Pairing Code (and Room ID when pairing over Cloud P2P). No app install needed.
             </p>
             <div className="space-y-2">
+              <input
+                value={cloudRoomInput}
+                onChange={(e) => setCloudRoomInput(e.target.value)}
+                placeholder="Cloud Room ID (optional, e.g. cfai-a1b2c3 — leave blank for LAN)"
+                className="w-full rounded-xl border border-charcoal-600 bg-charcoal-950 px-3 py-2 font-mono text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+              />
               <input
                 value={tokenInput}
                 onChange={(e) => setTokenInput(e.target.value.toUpperCase())}
