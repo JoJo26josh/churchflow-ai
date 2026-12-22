@@ -33,6 +33,7 @@ import {
   Activity,
   Smartphone,
   Tv,
+  Clock,
 } from 'lucide-react';
 import {
   DEFAULT_PREFERENCES,
@@ -75,6 +76,12 @@ import {
   tryExpandBookPrefix,
   type ReferenceSuggestion,
 } from '../lib/bibleData';
+import {
+  loadPersistedStageState,
+  makeStageNote,
+  openStageDisplay,
+  publishStageState,
+} from '../engines/stageSync';
 import type {
   AiProviderStatus,
   AppPreferences,
@@ -86,12 +93,15 @@ import type {
   DetectionType,
   HistoryEntry,
   LiveOutputState,
+  NdiStatusInfo,
   QueueItem,
   RemoteCommand,
+  RemoteDeviceInfo,
   RemoteHostInfo,
   ScriptureGroup,
   ScriptureTheme,
   SpeechProviderId,
+  StageDisplayState,
   TranscriptSegment,
   VoiceNavCommand,
 } from '../types/app';
@@ -101,6 +111,7 @@ import { ThemeEditorModal } from './ThemeEditorModal';
 import { TranslationsModal } from './TranslationsModal';
 import { SettingsModal } from './SettingsModal';
 import { RemoteHostModal } from './RemoteHostModal';
+import { OutputsModal } from './OutputsModal';
 import { Logo } from './Logo';
 import { useToast } from '../context/ToastContext';
 
@@ -210,15 +221,28 @@ export const LiveDashboard: React.FC = () => {
   const [remoteInfo, setRemoteInfo] = useState<RemoteHostInfo | null>(null);
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [remoteClients, setRemoteClients] = useState(0);
+  const [remoteDevices, setRemoteDevices] = useState<RemoteDeviceInfo[]>([]);
   const remoteWsRef = useRef<WebSocket | null>(null);
   const remoteSearchResultsRef = useRef<BibleVerse[]>([]);
   const remoteSearchQueryRef = useRef<string>('');
+
+  // Outputs, Stage Display (isolated channel) & NDI runtime status
+  const [showOutputsModal, setShowOutputsModal] = useState(false);
+  const [outputsInitialTab, setOutputsInitialTab] = useState<'outputs' | 'stage'>('outputs');
+  const [stageState, setStageState] = useState<StageDisplayState>(() => loadPersistedStageState());
+  const stageStateRef = useRef<StageDisplayState>(stageState);
+  stageStateRef.current = stageState;
+  const [ndiStatus, setNdiStatus] = useState<NdiStatusInfo | null>(null);
+  const [ndiLoading, setNdiLoading] = useState(false);
+
+  // Track recent auto-displayed passages so Automatic Mode never repeats the same scripture
+  const recentAutoDisplayedRef = useRef<Map<string, number>>(new Map());
 
   // Modals
   const [showThemes, setShowThemes] = useState(false);
   const [showTranslations, setShowTranslations] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  isModalOpenRef.current = showThemes || showTranslations || showSettings || showRemoteModal;
+  isModalOpenRef.current = showThemes || showTranslations || showSettings || showRemoteModal || showOutputsModal;
 
   // Live instant autocomplete suggestions (zero network calls)
   const searchSuggestions = useMemo<ReferenceSuggestion[]>(
@@ -397,6 +421,8 @@ export const LiveDashboard: React.FC = () => {
   }, []);
 
   const triggerManualActivity = useCallback(() => {
+    // Never hijack an operator who explicitly chose Manual Mode
+    if (prefsRef.current.operatorMode === 'manual') return;
     // Cancel any existing countdown so only ONE timer ever runs
     if (autoReturnTimerRef.current !== null) {
       window.clearInterval(autoReturnTimerRef.current);
@@ -508,16 +534,24 @@ export const LiveDashboard: React.FC = () => {
       } else if (
         cmd.action === 'next-verse' ||
         cmd.action === 'prev-verse' ||
+        cmd.action === 'next-slide' ||
+        cmd.action === 'prev-slide' ||
         cmd.action === 'next-chapter' ||
         cmd.action === 'prev-chapter'
       ) {
+        const mappedOp =
+          cmd.action === 'next-slide'
+            ? 'next-verse'
+            : cmd.action === 'prev-slide'
+              ? 'prev-verse'
+              : cmd.action;
         grp = await stepScripturePosition(
           code,
           cur.book,
           cur.chapter,
           cur.verseStart,
           cur.verseEnd,
-          cmd.action
+          mappedOp
         );
       }
 
@@ -592,6 +626,11 @@ export const LiveDashboard: React.FC = () => {
           },
         ]);
         contextRef.current = [...contextRef.current.slice(-7), text];
+        // Manual Mode: never execute or force voice navigation over operator control
+        if (prefsRef.current.operatorMode === 'manual') {
+          setStatus(isListening ? 'listening' : 'idle');
+          return;
+        }
         // Ambiguous commands ALWAYS ask operator confirmation — even in Automatic Mode!
         if (prefsRef.current.operatorMode === 'automatic' && !voiceCmd.ambiguous) {
           await executeVoiceNavCommand(voiceCmd);
@@ -647,15 +686,27 @@ export const LiveDashboard: React.FC = () => {
         });
       }
 
-      // Automatic Mode: ONLY high-confidence Exact References may auto-display (never semantic guesses, never if locked!)
+      // Automatic Mode: auto-display high-confidence Exact References AND high-confidence Bible Stories,
+      // while avoiding weak/uncertain matches, locked items, or repeated auto-display of the same passage.
       const top = result.items[0];
       const hasLocked = queueRef.current.some((q) => q.locked);
+      const topKey = `${top.translation}::${top.reference}`.toLowerCase();
+      const lastAutoTs = recentAutoDisplayedRef.current.get(topKey) || 0;
+      const isLiveSame =
+        liveStateRef.current.scripture?.reference.toLowerCase() === top.reference.toLowerCase() &&
+        liveStateRef.current.scripture?.translation.toLowerCase() === top.translation.toLowerCase();
+      const qualifiesAuto =
+        (top.detectionType === 'exact_reference' && top.confidence >= prefsRef.current.autoDisplayThreshold) ||
+        (top.detectionType === 'bible_story' && top.confidence >= Math.max(88, prefsRef.current.autoDisplayThreshold));
+
       if (
         prefsRef.current.operatorMode === 'automatic' &&
-        top.detectionType === 'exact_reference' &&
-        top.confidence >= prefsRef.current.autoDisplayThreshold &&
-        !hasLocked
+        qualifiesAuto &&
+        !hasLocked &&
+        !isLiveSame &&
+        Date.now() - lastAutoTs > 45_000
       ) {
+        recentAutoDisplayedRef.current.set(topKey, Date.now());
         await pushLiveScripture({
           reference: top.reference,
           translation: top.translation,
@@ -985,6 +1036,59 @@ export const LiveDashboard: React.FC = () => {
     return () => window.removeEventListener('keydown', onGlobalKeyDown);
   }, [handleStepVerse]);
 
+  // Sync isolated Stage Display channel (churchflow-stage-v1) whenever scripture, queue, notes, timer, or layout changes
+  const updateStageState = useCallback((next: StageDisplayState) => {
+    setStageState(next);
+    stageStateRef.current = next;
+    publishStageState(next);
+  }, []);
+
+  useEffect(() => {
+    const nextUpcoming =
+      queue.length > 0
+        ? { reference: queue[0].reference, translation: queue[0].translation, text: queue[0].text }
+        : null;
+    const merged: StageDisplayState = {
+      ...stageStateRef.current,
+      currentScripture: liveState.scripture,
+      upcomingScripture: nextUpcoming,
+      updatedAt: Date.now(),
+    };
+    setStageState(merged);
+    stageStateRef.current = merged;
+    publishStageState(merged);
+  }, [liveState.scripture, queue]);
+
+  // Real NDI runtime probe (never fakes NDI availability)
+  const fetchNdiStatus = useCallback(async () => {
+    setNdiLoading(true);
+    try {
+      const r = await fetch('/api/outputs/ndi/status');
+      if (!r.ok) throw new Error('ndi-probe-unavailable');
+      setNdiStatus((await r.json()) as NdiStatusInfo);
+    } catch {
+      setNdiStatus({
+        status: 'not-configured',
+        available: false,
+        sdkDetected: false,
+        nodeAddonInstalled: false,
+        ffmpegNdiSupported: false,
+        summary: 'NDI runtime status requires the local ChurchFlow AI server. No fake stream is active.',
+        installSteps: [
+          'Install NDI 6 Tools / Runtime from https://ndi.video/tools/ on your presentation laptop.',
+          'Install the Node.js native binding (`npm install grandiose`) inside the ChurchFlow AI desktop/server folder.',
+          'Restart ChurchFlow AI. Normal projector, browser, and Stage outputs work without NDI.',
+        ],
+      });
+    } finally {
+      setNdiLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchNdiStatus();
+  }, [fetchNdiStatus]);
+
   // Helper to broadcast fresh host state to all paired phone/iPad remotes
   const pushRemoteSyncSnapshot = useCallback(() => {
     const ws = remoteWsRef.current;
@@ -1003,6 +1107,7 @@ export const LiveDashboard: React.FC = () => {
           books: BIBLE_BOOKS.map((b) => b.name),
           searchQuery: remoteSearchQueryRef.current,
           searchResults: remoteSearchResultsRef.current.slice(0, 12),
+          stageNotes: stageStateRef.current.notes.slice(0, 12),
           updatedAt: Date.now(),
         },
       })
@@ -1018,6 +1123,7 @@ export const LiveDashboard: React.FC = () => {
       const data = (await r.json()) as RemoteHostInfo;
       setRemoteInfo(data);
       setRemoteClients(data.connectedClients || 0);
+      setRemoteDevices(data.devices || []);
     } catch {
       setRemoteInfo({
         hostSupported: false,
@@ -1027,7 +1133,10 @@ export const LiveDashboard: React.FC = () => {
         primaryUrl: '',
         qrDataUrl: '',
         pairingCode: '',
+        passwordEnabled: false,
+        expiresAt: null,
         connectedClients: 0,
+        devices: [],
       });
     } finally {
       setRemoteLoading(false);
@@ -1039,7 +1148,14 @@ export const LiveDashboard: React.FC = () => {
   }, [fetchRemoteInfo]);
 
   const handleRemoteToggle = useCallback(
-    async (payload: { enabled?: boolean; regenerateCode?: boolean }) => {
+    async (payload: {
+      enabled?: boolean;
+      regenerateCode?: boolean;
+      password?: string;
+      clearPassword?: boolean;
+      disconnectAll?: boolean;
+      revoke?: boolean;
+    }) => {
       setRemoteLoading(true);
       try {
         const r = await fetch('/api/remote/toggle', {
@@ -1051,7 +1167,12 @@ export const LiveDashboard: React.FC = () => {
         const data = (await r.json()) as RemoteHostInfo;
         setRemoteInfo(data);
         setRemoteClients(data.connectedClients || 0);
+        setRemoteDevices(data.devices || []);
         if (payload.regenerateCode) notify('Generated fresh pairing code & QR.', 'success');
+        if (payload.password) notify('Host password enabled — devices must reconnect.', 'success');
+        if (payload.clearPassword) notify('Host password disabled.', 'info');
+        if (payload.disconnectAll) notify('Disconnected all remote devices.', 'info');
+        if (payload.revoke) notify('Revoked remote access and rotated pairing code.', 'info');
       } catch (err) {
         notify(err instanceof Error ? err.message : 'Remote host toggle failed', 'error');
       } finally {
@@ -1063,11 +1184,36 @@ export const LiveDashboard: React.FC = () => {
 
   useEffect(() => {
     pushRemoteSyncSnapshot();
-  }, [pushRemoteSyncSnapshot, liveState, prefs.defaultTranslation, staged]);
+  }, [pushRemoteSyncSnapshot, liveState, prefs.defaultTranslation, staged, stageState.notes]);
 
   const executeRemoteCommand = useCallback(
     async (cmd: RemoteCommand) => {
       const code = prefsRef.current.defaultTranslation;
+      if (cmd.type === 'stage-note-add' && cmd.noteText) {
+        const added = makeStageNote(cmd.noteText, 'remote', Boolean(cmd.noteHighlighted));
+        updateStageState({
+          ...stageStateRef.current,
+          notes: [added, ...stageStateRef.current.notes],
+        });
+        notify('New private stage note added from Remote.', 'info');
+        return;
+      }
+      if (cmd.type === 'stage-note-toggle' && cmd.noteId) {
+        updateStageState({
+          ...stageStateRef.current,
+          notes: stageStateRef.current.notes.map((n) =>
+            n.id === cmd.noteId ? { ...n, completed: !n.completed, updatedAt: new Date().toISOString() } : n
+          ),
+        });
+        return;
+      }
+      if (cmd.type === 'stage-note-delete' && cmd.noteId) {
+        updateStageState({
+          ...stageStateRef.current,
+          notes: stageStateRef.current.notes.filter((n) => n.id !== cmd.noteId),
+        });
+        return;
+      }
       if (cmd.type === 'request-state') {
         pushRemoteSyncSnapshot();
         return;
@@ -1186,7 +1332,7 @@ export const LiveDashboard: React.FC = () => {
         }
       }
     },
-    [handleStepVerse, pushLiveScripture, pushRemoteSyncSnapshot, staged, updatePrefs]
+    [handleStepVerse, notify, pushLiveScripture, pushRemoteSyncSnapshot, staged, updatePrefs, updateStageState]
   );
 
   const execRemoteRef = useRef(executeRemoteCommand);
@@ -1209,6 +1355,7 @@ export const LiveDashboard: React.FC = () => {
         const msg = JSON.parse(String(ev.data));
         if (msg.type === 'remote-clients') {
           setRemoteClients(Number(msg.count || 0));
+          if (Array.isArray(msg.devices)) setRemoteDevices(msg.devices as RemoteDeviceInfo[]);
         } else if (msg.type === 'command' && msg.command) {
           execRemoteRef.current(msg.command as RemoteCommand);
         }
@@ -1322,7 +1469,7 @@ export const LiveDashboard: React.FC = () => {
             {stMeta.label}
           </div>
           <div className="hidden xl:flex items-center gap-1 rounded-lg border border-charcoal-700 bg-charcoal-950 p-0.5 text-[11px]">
-            {(['assisted', 'automatic'] as const).map((m) => (
+            {(['assisted', 'automatic', 'manual'] as const).map((m) => (
               <button
                 key={m}
                 type="button"
@@ -1370,6 +1517,38 @@ export const LiveDashboard: React.FC = () => {
           >
             <Palette className="h-3.5 w-3.5 text-purple-400" />
             <span className="hidden sm:inline">Themes</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              fetchNdiStatus();
+              setOutputsInitialTab('outputs');
+              setShowOutputsModal(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-charcoal-600 bg-charcoal-850 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-charcoal-800 hover:text-white"
+            title="Manage Congregation Output, Stage Display, External Monitors & NDI"
+          >
+            <Monitor className="h-3.5 w-3.5 text-sky-400" />
+            <span className="hidden sm:inline">Outputs</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setOutputsInitialTab('stage');
+              setShowOutputsModal(true);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/20 hover:text-white"
+            title="Stage Display Timer, Clock & Private Preacher Notes (never shown to congregation)"
+          >
+            <Clock className="h-3.5 w-3.5 text-amber-300" />
+            <span className="hidden sm:inline">Stage</span>
+            {stageState.notes.filter((n) => !n.completed).length > 0 && (
+              <span className="rounded-full bg-amber-400/25 px-1.5 py-0.5 font-mono text-[9.5px] font-bold text-amber-100">
+                {stageState.notes.filter((n) => !n.completed).length}
+              </span>
+            )}
           </button>
 
           <button
@@ -2664,13 +2843,42 @@ export const LiveDashboard: React.FC = () => {
         notify={notify}
       />
 
+      <OutputsModal
+        open={showOutputsModal}
+        initialTab={outputsInitialTab}
+        onClose={() => setShowOutputsModal(false)}
+        displays={displays}
+        projectionOn={liveState.projectionOn ?? liveState.isLive}
+        screenOn={liveState.screenOn ?? !liveState.isBlanked}
+        ndiStatus={ndiStatus}
+        ndiLoading={ndiLoading}
+        stageState={stageState}
+        onUpdateStage={updateStageState}
+        onOpenCongregation={(id) => handleOpenProjector(id)}
+        onOpenStage={() => {
+          const res = openStageDisplay();
+          if (res.blocked) notify('Popup blocked. Open /#/stage in a new tab.', 'info');
+          else notify('Opened private Stage Display window.', 'success');
+        }}
+        onRefreshNdi={fetchNdiStatus}
+        notify={notify}
+      />
+
       <RemoteHostModal
         open={showRemoteModal}
         onClose={() => setShowRemoteModal(false)}
-        info={remoteInfo ? { ...remoteInfo, connectedClients: remoteClients } : null}
+        info={
+          remoteInfo
+            ? { ...remoteInfo, connectedClients: remoteClients, devices: remoteDevices }
+            : null
+        }
         loading={remoteLoading}
         onToggleEnabled={(enabled) => handleRemoteToggle({ enabled })}
         onRegenerateCode={() => handleRemoteToggle({ regenerateCode: true })}
+        onSetPassword={(password) => handleRemoteToggle({ password })}
+        onClearPassword={() => handleRemoteToggle({ clearPassword: true })}
+        onDisconnectAll={() => handleRemoteToggle({ disconnectAll: true })}
+        onRevokeAccess={() => handleRemoteToggle({ revoke: true })}
         onRefresh={fetchRemoteInfo}
         notify={notify}
       />

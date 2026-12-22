@@ -20,7 +20,7 @@ import { Logo } from './Logo';
 // Connects directly to the laptop's local WebSocket relay (/ws/remote) so the laptop
 // remains the single host driving the projector. Never runs standalone fake Bible state.
 
-type ConnState = 'connecting' | 'connected' | 'reconnecting' | 'unauthorized' | 'disabled' | 'disconnected';
+type ConnState = 'connecting' | 'connected' | 'reconnecting' | 'unauthorized' | 'password-required' | 'expired' | 'disabled' | 'disconnected';
 
 function getInitialToken(): string {
   try {
@@ -42,6 +42,10 @@ function getInitialToken(): string {
 export const RemoteControlPage: React.FC = () => {
   const [token, setToken] = useState<string>(getInitialToken);
   const [tokenInput, setTokenInput] = useState<string>(getInitialToken);
+  const [password, setPassword] = useState<string>('');
+  const [passwordInput, setPasswordInput] = useState<string>('');
+  const [stageNoteText, setStageNoteText] = useState<string>('');
+  const [stageNoteHi, setStageNoteHi] = useState<boolean>(false);
   const [conn, setConn] = useState<ConnState>(getInitialToken() ? 'connecting' : 'disconnected');
   const [sync, setSync] = useState<RemoteSyncSnapshot | null>(null);
   const [statusMsg, setStatusMsg] = useState<string>('');
@@ -69,7 +73,7 @@ export const RemoteControlPage: React.FC = () => {
     ws.send(JSON.stringify({ type: 'command', command: payload }));
   }, []);
 
-  const connect = useCallback((pairingToken: string) => {
+  const connect = useCallback((pairingToken: string, pwd = '') => {
     const clean = pairingToken.trim().toUpperCase();
     if (!clean) return;
     if (reconnectTimerRef.current) {
@@ -87,7 +91,8 @@ export const RemoteControlPage: React.FC = () => {
     }
 
     const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const wsUrl = `${proto}://${window.location.host}/ws/remote?role=remote&token=${encodeURIComponent(clean)}`;
+    const pwdPart = pwd ? `&password=${encodeURIComponent(pwd)}` : '';
+    const wsUrl = `${proto}://${window.location.host}/ws/remote?role=remote&token=${encodeURIComponent(clean)}${pwdPart}`;
     setConn(retryCountRef.current > 0 ? 'reconnecting' : 'connecting');
     setStatusMsg('');
 
@@ -135,16 +140,31 @@ export const RemoteControlPage: React.FC = () => {
         setStatusMsg('Remote Host Mode is disabled on the laptop.');
         return;
       }
+      if (ev.code === 4004) {
+        setConn('expired');
+        setStatusMsg('Pairing session expired. Scan the fresh QR code on the laptop.');
+        return;
+      }
+      if (ev.code === 4005) {
+        setConn('disconnected');
+        setStatusMsg('Disconnected by host operator.');
+        return;
+      }
+      if (ev.code === 4006) {
+        setConn('password-required');
+        setStatusMsg(pwd ? 'Incorrect host password. Try again.' : 'This laptop requires a host password.');
+        return;
+      }
       setConn('reconnecting');
       const delay = Math.min(8000, 1000 * Math.pow(1.5, retryCountRef.current));
       retryCountRef.current += 1;
-      reconnectTimerRef.current = window.setTimeout(() => connect(clean), delay);
+      reconnectTimerRef.current = window.setTimeout(() => connect(clean, pwd), delay);
     };
   }, []);
 
   useEffect(() => {
     activeRef.current = true;
-    if (token) connect(token);
+    if (token) connect(token, password);
     return () => {
       activeRef.current = false;
       if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
@@ -153,7 +173,7 @@ export const RemoteControlPage: React.FC = () => {
         wsRef.current.close();
       }
     };
-  }, [token, connect]);
+  }, [token, password, connect]);
 
   const handleQueryChange = (val: string) => {
     if (val.endsWith(' ')) {
@@ -186,6 +206,8 @@ export const RemoteControlPage: React.FC = () => {
     connecting: { label: 'CONNECTING…', cls: 'border-sky-500/40 bg-sky-500/15 text-sky-300' },
     reconnecting: { label: 'RECONNECTING…', cls: 'border-amber-500/40 bg-amber-500/15 text-amber-300' },
     unauthorized: { label: 'INVALID CODE', cls: 'border-red-500/45 bg-red-500/15 text-red-300' },
+    'password-required': { label: 'PASSWORD NEEDED', cls: 'border-amber-400/50 bg-amber-500/15 text-amber-200' },
+    expired: { label: 'EXPIRED', cls: 'border-red-500/45 bg-red-500/15 text-red-300' },
     disabled: { label: 'HOST DISABLED', cls: 'border-slate-500/40 bg-slate-500/15 text-slate-300' },
     disconnected: { label: 'NOT PAIRED', cls: 'border-charcoal-600 bg-charcoal-850 text-slate-400' },
   };
@@ -201,31 +223,41 @@ export const RemoteControlPage: React.FC = () => {
       </header>
 
       <main className="mx-auto w-full max-w-lg flex-1 p-4 space-y-4">
-        {/* Pairing Screen when not paired or invalid code */}
+        {/* Pairing Screen when not paired or invalid code / password required */}
         {conn !== 'connected' && (
           <form
             onSubmit={(e) => {
               e.preventDefault();
               retryCountRef.current = 0;
-              setToken(tokenInput.trim().toUpperCase());
+              const nextTok = tokenInput.trim().toUpperCase();
+              setToken(nextTok);
+              setPassword(passwordInput);
+              connect(nextTok, passwordInput);
             }}
             className="rounded-2xl border border-charcoal-750 bg-charcoal-900 p-4 space-y-3"
           >
             <h1 className="text-sm font-semibold text-white">Pair with Laptop Host</h1>
             <p className="text-xs text-slate-400 leading-relaxed">
-              Enter the 6-character pairing code shown in <strong>ChurchFlow AI → Remote</strong> on the host laptop (same Wi-Fi network).
+              Enter the 6-character pairing code shown in <strong>ChurchFlow AI → Remote</strong> on the host laptop (same Wi-Fi network). No app install needed.
             </p>
-            <div className="flex gap-2">
+            <div className="space-y-2">
               <input
                 value={tokenInput}
                 onChange={(e) => setTokenInput(e.target.value.toUpperCase())}
-                placeholder="e.g. A3F9C1"
+                placeholder="Pairing Code (e.g. A3F9C1)"
                 maxLength={12}
-                className="flex-1 rounded-xl border border-charcoal-600 bg-charcoal-950 px-3 py-2.5 font-mono text-base tracking-[0.2em] uppercase text-white focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-xl border border-charcoal-600 bg-charcoal-950 px-3 py-2.5 font-mono text-base tracking-[0.2em] uppercase text-white focus:border-indigo-500 focus:outline-none"
+              />
+              <input
+                type="password"
+                value={passwordInput}
+                onChange={(e) => setPasswordInput(e.target.value)}
+                placeholder="Host Password (only if required by laptop)"
+                className="w-full rounded-xl border border-charcoal-600 bg-charcoal-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
               />
               <button
                 type="submit"
-                className="rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500"
+                className="w-full rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500"
               >
                 Connect
               </button>
@@ -511,6 +543,77 @@ export const RemoteControlPage: React.FC = () => {
               Next Ch
             </button>
           </div>
+        </section>
+
+        {/* Private Stage Note Sender (shows ONLY on Preacher Stage Display, NEVER Congregation!) */}
+        <section className="rounded-2xl border border-amber-400/30 bg-amber-500/[0.04] p-4 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="font-mono text-[10px] font-semibold uppercase tracking-widest text-amber-300">
+              Send Private Stage Note
+            </span>
+            <span className="font-mono text-[9.5px] text-amber-200/80">Stage Only</span>
+          </div>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!stageNoteText.trim()) return;
+              sendCommand({
+                type: 'stage-note-add',
+                noteText: stageNoteText.trim(),
+                noteHighlighted: stageNoteHi,
+              });
+              setStageNoteText('');
+              setStageNoteHi(false);
+            }}
+            className="space-y-2"
+          >
+            <input
+              type="text"
+              value={stageNoteText}
+              onChange={(e) => setStageNoteText(e.target.value)}
+              placeholder="e.g. 5 minutes left · mention announcement…"
+              className="w-full rounded-xl border border-charcoal-600 bg-charcoal-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
+            />
+            <div className="flex items-center justify-between">
+              <label className="flex items-center gap-1.5 text-[11px] text-amber-200">
+                <input
+                  type="checkbox"
+                  checked={stageNoteHi}
+                  onChange={(e) => setStageNoteHi(e.target.checked)}
+                  className="accent-amber-400"
+                />
+                Highlight
+              </label>
+              <button
+                type="submit"
+                disabled={conn !== 'connected' || !stageNoteText.trim()}
+                className="rounded-xl bg-amber-600 px-3.5 py-1.5 text-xs font-semibold text-white disabled:opacity-40"
+              >
+                Send to Stage
+              </button>
+            </div>
+          </form>
+          {sync?.stageNotes && sync.stageNotes.length > 0 && (
+            <div className="space-y-1 pt-1">
+              {sync.stageNotes.slice(0, 4).map((n) => (
+                <div
+                  key={n.id}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-charcoal-750 bg-charcoal-950 px-2.5 py-1.5 text-[11px] text-slate-200"
+                >
+                  <span className={n.completed ? 'line-through text-slate-500 truncate' : 'truncate'}>
+                    {n.text}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => sendCommand({ type: 'stage-note-delete', noteId: n.id })}
+                    className="shrink-0 text-[10px] text-red-300"
+                  >
+                    Del
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         <footer className="pb-4 text-center text-[10.5px] text-slate-500">

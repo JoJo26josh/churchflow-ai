@@ -4,9 +4,13 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { execSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import QRCode from 'qrcode';
 import { WebSocketServer } from 'ws';
 import { z } from 'zod';
+
+const require = createRequire(import.meta.url);
 
 // Lightweight login-free local server for ChurchFlow AI v2.
 // - Keeps optional AI/Speech API keys protected server-side
@@ -43,10 +47,54 @@ function readAiConfig() {
 // ============== REAL LAN REMOTE CONTROL HOST STATE ==============
 let remoteEnabled = true;
 let pairingCode = crypto.randomBytes(3).toString('hex').toUpperCase(); // 6-char random hex token
+let sessionTtlHours = 8;
+let expiresAtMs = Date.now() + sessionTtlHours * 3600 * 1000;
+let passwordSalt = null;
+let passwordHash = null; // scrypt hex hash (never returned to clients!)
 let lastSyncState = null;
 const processedCmdIds = new Set();
 const hostSockets = new Set();
-const remoteSockets = new Set();
+const remoteSockets = new Map(); // ws -> { id, label, ip, connectedAt }
+
+function hashPassword(pwd, salt) {
+  return crypto.scryptSync(pwd, salt, 32).toString('hex');
+}
+
+function verifyPassword(candidate) {
+  if (!passwordHash || !passwordSalt) return true;
+  if (!candidate) return false;
+  const check = crypto.scryptSync(String(candidate), passwordSalt, 32);
+  const stored = Buffer.from(passwordHash, 'hex');
+  return check.length === stored.length && crypto.timingSafeEqual(check, stored);
+}
+
+function parseDeviceLabel(ua = '') {
+  const s = String(ua);
+  if (/iPad/i.test(s)) return 'iPad Safari';
+  if (/iPhone/i.test(s)) return 'iPhone Safari';
+  if (/Android/i.test(s)) return /Chrome/i.test(s) ? 'Android Chrome' : 'Android Browser';
+  if (/Macintosh/i.test(s)) return 'Mac Browser';
+  if (/Windows/i.test(s)) return 'Windows Browser';
+  if (/Linux/i.test(s)) return 'Linux Browser';
+  return 'Remote Device';
+}
+
+function refreshPairingSession(rotate = true) {
+  if (rotate) pairingCode = crypto.randomBytes(3).toString('hex').toUpperCase();
+  expiresAtMs = Date.now() + sessionTtlHours * 3600 * 1000;
+}
+
+function disconnectAllRemotes(code, reason) {
+  for (const ws of Array.from(remoteSockets.keys())) {
+    try {
+      ws.close(code, reason);
+    } catch {
+      // ignore
+    }
+  }
+  remoteSockets.clear();
+  broadcastRemoteCount();
+}
 
 function getLanIpv4Addresses() {
   const nets = os.networkInterfaces();
@@ -59,7 +107,6 @@ function getLanIpv4Addresses() {
       }
     }
   }
-  // Prefer private RFC-1918 LAN addresses first (192.168.*, 10.*, 172.16-31.*)
   out.sort((a, b) => {
     const score = (ip) => (ip.startsWith('192.168.') ? 0 : ip.startsWith('10.') ? 1 : ip.startsWith('172.') ? 2 : 3);
     return score(a) - score(b);
@@ -67,7 +114,66 @@ function getLanIpv4Addresses() {
   return Array.from(new Set(out));
 }
 
+function probeNdiRuntime() {
+  let nodeAddonInstalled = false;
+  try {
+    require.resolve('grandiose');
+    nodeAddonInstalled = true;
+  } catch {
+    nodeAddonInstalled = false;
+  }
+
+  const candidatePaths = [
+    '/usr/lib/libndi.so',
+    '/usr/lib/x86_64-linux-gnu/libndi.so',
+    '/usr/local/lib/libndi.so',
+    '/usr/lib/libndi.so.5',
+    '/usr/lib/libndi.so.6',
+    '/Library/NDI SDK for Apple/lib/macOS/libndi.dylib',
+    '/usr/local/lib/libndi.dylib',
+    'C:\\Program Files\\NDI\\NDI 6 Runtime\\v6\\Processing.NDI.Lib.x64.dll',
+    'C:\\Program Files\\NDI\\NDI 5 Runtime\\v5\\Processing.NDI.Lib.x64.dll',
+  ];
+  const sdkDetected = candidatePaths.some((p) => {
+    try {
+      return fs.existsSync(p);
+    } catch {
+      return false;
+    }
+  });
+
+  let ffmpegNdiSupported = false;
+  try {
+    const out = execSync('ffmpeg -hide_banner -devices 2>/dev/null || true', { timeout: 1500 }).toString();
+    ffmpegNdiSupported = /ndi/i.test(out);
+  } catch {
+    ffmpegNdiSupported = false;
+  }
+
+  const available = (nodeAddonInstalled && sdkDetected) || ffmpegNdiSupported;
+  return {
+    status: available ? 'disconnected' : 'not-configured',
+    available,
+    sdkDetected,
+    nodeAddonInstalled,
+    ffmpegNdiSupported,
+    summary: available
+      ? 'NDI runtime detected. Ready to configure stream sender.'
+      : 'NDI runtime/SDK is not installed on this machine. No fake stream is active.',
+    installSteps: [
+      'Install NDI 6 Tools / NDI Runtime from https://ndi.video/tools/ on the presentation laptop.',
+      'Install the native Node.js NDI binding in the ChurchFlow AI desktop/server folder: npm install grandiose',
+      'Restart ChurchFlow AI so the local server detects libndi / Processing.NDI.Lib.x64.dll automatically.',
+      'Congregation Display, Stage Display, and extended-monitor projector outputs work normally without NDI.',
+    ],
+  };
+}
+
 async function buildRemoteHostInfo() {
+  if (Date.now() > expiresAtMs) {
+    refreshPairingSession(true);
+    disconnectAllRemotes(4004, 'Pairing session expired');
+  }
   const ips = getLanIpv4Addresses();
   const urls = ips.map((ip) => `http://${ip}:${PORT}/#/remote?token=${pairingCode}`);
   const fallbackUrl = `http://127.0.0.1:${PORT}/#/remote?token=${pairingCode}`;
@@ -92,12 +198,19 @@ async function buildRemoteHostInfo() {
     primaryUrl,
     qrDataUrl,
     pairingCode,
+    passwordEnabled: Boolean(passwordHash),
+    expiresAt: remoteEnabled ? new Date(expiresAtMs).toISOString() : null,
     connectedClients: remoteSockets.size,
+    devices: Array.from(remoteSockets.values()),
   };
 }
 
 function broadcastRemoteCount() {
-  const payload = JSON.stringify({ type: 'remote-clients', count: remoteSockets.size });
+  const payload = JSON.stringify({
+    type: 'remote-clients',
+    count: remoteSockets.size,
+    devices: Array.from(remoteSockets.values()),
+  });
   for (const ws of hostSockets) {
     if (ws.readyState === 1) ws.send(payload);
   }
@@ -113,6 +226,10 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
+app.get('/api/outputs/ndi/status', (_req, res) => {
+  res.json(probeNdiRuntime());
+});
+
 app.get('/api/remote/info', async (_req, res) => {
   res.json(await buildRemoteHostInfo());
 });
@@ -121,32 +238,44 @@ app.post('/api/remote/toggle', async (req, res) => {
   const schema = z.object({
     enabled: z.boolean().optional(),
     regenerateCode: z.boolean().optional(),
+    password: z.string().min(4).max(64).optional(),
+    clearPassword: z.boolean().optional(),
+    sessionTtlHours: z.number().min(1).max(72).optional(),
+    disconnectAll: z.boolean().optional(),
+    revoke: z.boolean().optional(),
   });
   const parsed = schema.safeParse(req.body || {});
-  if (!parsed.success) return res.status(400).json({ error: 'Invalid remote host request.' });
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid remote host request.' });
 
-  if (typeof parsed.data.enabled === 'boolean') remoteEnabled = parsed.data.enabled;
-  if (parsed.data.regenerateCode) {
-    pairingCode = crypto.randomBytes(3).toString('hex').toUpperCase();
-    // Disconnect existing remotes so old token is immediately revoked
-    for (const ws of remoteSockets) {
-      try {
-        ws.close(4002, 'Pairing code rotated by host');
-      } catch {
-        // ignore
-      }
-    }
-    remoteSockets.clear();
+  if (typeof parsed.data.sessionTtlHours === 'number') {
+    sessionTtlHours = parsed.data.sessionTtlHours;
+    expiresAtMs = Date.now() + sessionTtlHours * 3600 * 1000;
   }
-  if (!remoteEnabled) {
-    for (const ws of remoteSockets) {
-      try {
-        ws.close(4003, 'Remote host disabled');
-      } catch {
-        // ignore
-      }
-    }
-    remoteSockets.clear();
+  if (parsed.data.clearPassword) {
+    passwordSalt = null;
+    passwordHash = null;
+    disconnectAllRemotes(4002, 'Host password disabled — reconnect cleanly');
+  } else if (parsed.data.password) {
+    passwordSalt = crypto.randomBytes(16).toString('hex');
+    passwordHash = hashPassword(parsed.data.password, passwordSalt);
+    disconnectAllRemotes(4002, 'Host password updated — reconnect with password');
+  }
+  if (parsed.data.disconnectAll) {
+    disconnectAllRemotes(4005, 'Disconnected by host operator');
+  }
+  if (parsed.data.revoke) {
+    remoteEnabled = false;
+    refreshPairingSession(true);
+    disconnectAllRemotes(4002, 'Remote access revoked by host operator');
+  }
+  if (typeof parsed.data.enabled === 'boolean') {
+    remoteEnabled = parsed.data.enabled;
+    if (!remoteEnabled) disconnectAllRemotes(4003, 'Remote host disabled');
+    else if (Date.now() > expiresAtMs) refreshPairingSession(true);
+  }
+  if (parsed.data.regenerateCode) {
+    refreshPairingSession(true);
+    disconnectAllRemotes(4002, 'Pairing code rotated by host');
   }
   broadcastRemoteCount();
   res.json(await buildRemoteHostInfo());
@@ -272,17 +401,18 @@ wss.on('connection', (ws, req) => {
   const url = new URL(req.url || '/ws/remote', `http://${req.headers.host || 'localhost'}`);
   const role = url.searchParams.get('role');
   const token = (url.searchParams.get('token') || '').trim().toUpperCase();
+  const password = url.searchParams.get('password') || '';
 
   if (role === 'host') {
     hostSockets.add(ws);
-    ws.send(JSON.stringify({ type: 'remote-clients', count: remoteSockets.size }));
+    ws.send(JSON.stringify({ type: 'remote-clients', count: remoteSockets.size, devices: Array.from(remoteSockets.values()) }));
     ws.on('message', (raw) => {
       try {
         const msg = JSON.parse(String(raw));
         if (msg?.type === 'sync-state' && msg.state) {
           lastSyncState = msg.state;
           const out = JSON.stringify({ type: 'sync-state', state: lastSyncState });
-          for (const rws of remoteSockets) {
+          for (const rws of remoteSockets.keys()) {
             if (rws.readyState === 1) rws.send(out);
           }
         }
@@ -301,11 +431,26 @@ wss.on('connection', (ws, req) => {
       ws.close(4003, 'Remote host mode is currently disabled on the laptop.');
       return;
     }
+    if (Date.now() > expiresAtMs) {
+      refreshPairingSession(true);
+      ws.close(4004, 'Pairing session expired. Scan the new QR code on the laptop.');
+      return;
+    }
     if (!token || token !== pairingCode) {
       ws.close(4001, 'Invalid pairing code.');
       return;
     }
-    remoteSockets.add(ws);
+    if (!verifyPassword(password)) {
+      ws.close(4006, 'Host password required or incorrect.');
+      return;
+    }
+    const devInfo = {
+      id: `dev-${crypto.randomBytes(3).toString('hex')}`,
+      label: parseDeviceLabel(req.headers['user-agent']),
+      ip: (req.socket?.remoteAddress || '').replace(/^::ffff:/, '') || 'LAN',
+      connectedAt: new Date().toISOString(),
+    };
+    remoteSockets.set(ws, devInfo);
     broadcastRemoteCount();
     if (lastSyncState) {
       ws.send(JSON.stringify({ type: 'sync-state', state: lastSyncState }));

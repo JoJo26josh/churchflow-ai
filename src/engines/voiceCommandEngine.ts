@@ -2,84 +2,129 @@ import type { VoiceNavCommand } from '../types/app';
 import { detectSpokenReferences } from './referenceDetector';
 import { parseBibleReference, validateAndCanonicalizeBook } from '../lib/bibleData';
 
-// Dedicated Voice-Controlled Bible Navigation Engine.
+// Dedicated Natural-Language Voice Navigation Engine.
 // Runs in a separate pipeline from transcription and semantic Bible search.
-// Supports natural conversational phrasing while strictly guarding against
-// ordinary preaching sentences (e.g. "Jesus told His disciples to go to the next town").
+// Normalizes conversational fillers, evaluates sentence intent + preaching guardrails,
+// handles single-word ("Next", "Previous"), full-sentence ("Can we go to the next verse?",
+// "Let's go to the next slide", "Can we go back one chapter?"), and explicit references
+// ("Let's read Philippians 4:13", "Can we open Genesis chapter 21?").
 
 interface CommandPattern {
   action: VoiceNavCommand['action'];
   regex: RegExp;
   confidence: number;
   reason: string;
+  ambiguous?: boolean;
 }
 
+const LEAD_FILLERS =
+  /^(?:(?:uh|um|ah|well|so|okay|ok|alright|right|now|please|kindly|hey|brother|sister|media|team|operator|church|friends|everyone)[,.\s]+)+/i;
+const TRAIL_FILLERS =
+  /[,.\s]+(?:please|thank\s+you|thanks|now|right\s+now|for\s+me|for\s+us|brother|sister|media|team)?[.!?,]*$/i;
+
 const STRICT_COMMAND_PATTERNS: CommandPattern[] = [
-  // Single-word or short natural "next" / "next verse"
+  // Slide navigation (must run before generic next/prev)
   {
-    action: 'next-verse',
-    regex: /^\s*(?:please\s+|okay\s+|ok\s+|alright\s+|now\s+)?(?:can\s+(?:we|you)\s+|let'?s\s+|could\s+we\s+)?(?:go\s+(?:to\s+(?:the\s+)?)?|move\s+(?:to\s+(?:the\s+)?)?|advance\s+(?:to\s+(?:the\s+)?)?|show\s+(?:the\s+)?)?next(?:\s+verse|\s+one)?(?:\s+please)?[.!?,]*\s*$/i,
-    confidence: 96,
-    reason: 'Natural voice command: Next verse',
+    action: 'next-slide',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|would\s+you\s+|let'?s\s+|we\s+can\s+)?(?:go\s+(?:forward\s+|to\s+(?:the\s+)?)?|move\s+(?:forward\s+|to\s+(?:the\s+)?)?|advance\s+(?:to\s+(?:the\s+)?)?|show\s+(?:the\s+)?)?(?:next|following)\s+slide$/i,
+    confidence: 97,
+    reason: 'Natural voice command: Next slide',
   },
-  // Single-word or short natural "previous" / "previous verse" / "go back"
   {
-    action: 'prev-verse',
-    regex: /^\s*(?:please\s+|okay\s+|ok\s+|alright\s+|now\s+)?(?:can\s+(?:we|you)\s+|let'?s\s+|could\s+we\s+)?(?:go\s+(?:back\s+(?:one\s+|a\s+|to\s+(?:the\s+)?)?|to\s+(?:the\s+)?)?|move\s+(?:back\s+)?(?:to\s+(?:the\s+)?)?|show\s+(?:the\s+)?)?(?:previous|prev|last|back\s+a)(?:\s+verse|\s+one)?(?:\s+please)?[.!?,]*\s*$/i,
-    confidence: 96,
-    reason: 'Natural voice command: Previous verse',
+    action: 'prev-slide',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|would\s+you\s+|let'?s\s+|we\s+can\s+)?(?:go\s+(?:back\s+(?:one\s+|to\s+(?:the\s+)?)?|to\s+(?:the\s+)?)?|move\s+(?:back\s+(?:one\s+|to\s+(?:the\s+)?)?|to\s+(?:the\s+)?)?|return\s+to\s+(?:the\s+)?|show\s+(?:the\s+)?)?(?:previous|prev|last)\s+slide$/i,
+    confidence: 97,
+    reason: 'Natural voice command: Previous slide',
   },
-  // Explicit "go back" without noun (ambiguous between verse/passage -> confirm if unsure, or prev-verse at high conf)
   {
-    action: 'prev-verse',
-    regex: /^\s*(?:please\s+|okay\s+|ok\s+)?(?:can\s+we\s+)?go\s+back(?:\s+one|\s+a\s+verse)?(?:\s+please)?[.!?,]*\s*$/i,
-    confidence: 88,
-    reason: 'Natural voice command: Previous verse',
+    action: 'prev-slide',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|let'?s\s+)?(?:go|move)\s+back\s+one\s+slide$/i,
+    confidence: 97,
+    reason: 'Natural voice command: Go back one slide',
   },
-  // Next chapter
+  {
+    action: 'next-slide',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|let'?s\s+)?(?:go|move)\s+forward\s+one\s+slide$/i,
+    confidence: 97,
+    reason: 'Natural voice command: Go forward one slide',
+  },
+
+  // Chapter navigation (must run before generic next/prev)
   {
     action: 'next-chapter',
-    regex: /^\s*(?:please\s+|okay\s+|ok\s+|now\s+)?(?:can\s+(?:we|you)\s+|let'?s\s+|could\s+we\s+)?(?:go\s+(?:to\s+(?:the\s+)?)?|move\s+(?:to\s+(?:the\s+)?)?|advance\s+(?:to\s+(?:the\s+)?)?|open\s+(?:the\s+)?|turn\s+to\s+(?:the\s+)?)?next\s+chapter(?:\s+please)?[.!?,]*\s*$/i,
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|would\s+you\s+|let'?s\s+|we\s+can\s+)?(?:go\s+(?:forward\s+(?:one\s+|to\s+(?:the\s+)?)?|to\s+(?:the\s+)?)?|move\s+(?:forward\s+(?:one\s+|to\s+(?:the\s+)?)?|to\s+(?:the\s+)?)?|advance\s+(?:to\s+(?:the\s+)?)?|open\s+(?:the\s+)?|turn\s+to\s+(?:the\s+)?)?(?:next|following)\s+chapter$/i,
     confidence: 97,
     reason: 'Natural voice command: Next chapter',
   },
-  // Previous chapter
+  {
+    action: 'next-chapter',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|let'?s\s+)?(?:go|move)\s+forward\s+one\s+chapter$/i,
+    confidence: 97,
+    reason: 'Natural voice command: Go forward one chapter',
+  },
   {
     action: 'prev-chapter',
-    regex: /^\s*(?:please\s+|okay\s+|ok\s+|now\s+)?(?:can\s+(?:we|you)\s+|let'?s\s+|could\s+we\s+)?(?:go\s+(?:back\s+(?:one\s+|to\s+(?:the\s+)?)?|to\s+(?:the\s+)?)?|move\s+(?:to\s+(?:the\s+)?)?|open\s+(?:the\s+)?)?(?:previous|prev|last|back\s+one)\s+chapter(?:\s+please)?[.!?,]*\s*$/i,
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|would\s+you\s+|let'?s\s+|we\s+can\s+)?(?:go\s+(?:back\s+(?:one\s+|to\s+(?:the\s+)?)?|to\s+(?:the\s+)?)?|move\s+(?:back\s+(?:one\s+|to\s+(?:the\s+)?)?|to\s+(?:the\s+)?)?|return\s+to\s+(?:the\s+)?|open\s+(?:the\s+)?|turn\s+back\s+to\s+(?:the\s+)?)?(?:previous|prev|last)\s+chapter$/i,
     confidence: 97,
     reason: 'Natural voice command: Previous chapter',
   },
-  // Previous passage
-  {
-    action: 'prev-passage',
-    regex: /^\s*(?:please\s+|okay\s+|ok\s+)?(?:can\s+we\s+)?(?:go\s+(?:back\s+to\s+(?:the\s+)?|to\s+(?:the\s+)?))?(?:previous|last)\s+passage(?:\s+please)?[.!?,]*\s*$/i,
-    confidence: 95,
-    reason: 'Natural voice command: Previous passage',
-  },
-  // Explicit "go back one chapter"
   {
     action: 'prev-chapter',
-    regex: /^\s*(?:please\s+|okay\s+|ok\s+)?(?:can\s+we\s+)?go\s+back\s+one\s+chapter(?:\s+please)?[.!?,]*\s*$/i,
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|let'?s\s+)?(?:go|move)\s+back\s+(?:one|a)\s+chapter$/i,
     confidence: 97,
     reason: 'Natural voice command: Go back one chapter',
   },
-  // Explicit "go back one verse"
+  // "Can we go this chapter?" -> ambiguous intent (never auto-executes silently!)
+  {
+    action: 'next-chapter',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|let'?s\s+)?go\s+(?:to\s+)?this\s+chapter$/i,
+    confidence: 68,
+    ambiguous: true,
+    reason: 'Ambiguous command ("go this chapter") — confirm advancing to next chapter?',
+  },
+
+  // Previous passage
+  {
+    action: 'prev-passage',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|let'?s\s+)?(?:go\s+(?:back\s+to\s+(?:the\s+)?|to\s+(?:the\s+)?)|return\s+to\s+(?:the\s+)?)?(?:previous|last)\s+passage$/i,
+    confidence: 95,
+    reason: 'Natural voice command: Previous passage',
+  },
+
+  // Verse navigation (including single-word "Next", "Previous", "Go forward one verse", "Go back one verse")
+  {
+    action: 'next-verse',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|would\s+you\s+|let'?s\s+|we\s+can\s+)?(?:go\s+(?:forward\s+(?:one\s+|to\s+(?:the\s+)?)?|to\s+(?:the\s+)?)?|move\s+(?:forward\s+(?:one\s+|to\s+(?:the\s+)?)?|to\s+(?:the\s+)?)?|advance\s+(?:to\s+(?:the\s+)?)?|show\s+(?:the\s+)?)?(?:next|following)(?:\s+verse|\s+one)?$/i,
+    confidence: 96,
+    reason: 'Natural voice command: Next verse',
+  },
+  {
+    action: 'next-verse',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|let'?s\s+)?(?:go|move)\s+forward(?:\s+one\s+verse|\s+a\s+verse|\s+one)?$/i,
+    confidence: 96,
+    reason: 'Natural voice command: Go forward one verse',
+  },
   {
     action: 'prev-verse',
-    regex: /^\s*(?:please\s+|okay\s+|ok\s+)?(?:can\s+we\s+)?go\s+back\s+one\s+verse(?:\s+please)?[.!?,]*\s*$/i,
-    confidence: 97,
-    reason: 'Natural voice command: Go back one verse',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|would\s+you\s+|let'?s\s+|we\s+can\s+)?(?:go\s+(?:back\s+(?:one\s+|a\s+|to\s+(?:the\s+)?)?|to\s+(?:the\s+)?)?|move\s+(?:back\s+(?:one\s+|to\s+(?:the\s+)?)?|to\s+(?:the\s+)?)?|return\s+to\s+(?:the\s+)?|show\s+(?:the\s+)?)?(?:previous|prev|last)(?:\s+verse|\s+one)?$/i,
+    confidence: 96,
+    reason: 'Natural voice command: Previous verse',
+  },
+  {
+    action: 'prev-verse',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|let'?s\s+)?(?:go|move)\s+back(?:\s+one\s+verse|\s+a\s+verse|\s+one|\s+a\s+bit)?$/i,
+    confidence: 95,
+    reason: 'Natural voice command: Previous verse',
   },
 ];
 
 // Action cues required to interpret a spoken Bible reference as a direct navigation command
 const GOTO_CUE_RE =
-  /\b(?:open(?:\s+up)?|take\s+me\s+to|go\s+to|can\s+we\s+(?:go\s+to|read|open|turn\s+to)|let'?s\s+(?:read|open|go\s+to|turn\s+to)|turn(?:\s+your\s+bibles?)?\s+to|pull\s+up|jump\s+to|show(?:\s+me)?|navigate\s+to|display)\s+/i;
+  /\b(?:open(?:\s+up)?|take\s+me\s+to|go\s+to|can\s+we\s+(?:go\s+to|read|open|turn\s+to|look\s+at)|could\s+we\s+(?:go\s+to|read|open|turn\s+to)|let'?s\s+(?:read|open|go\s+to|turn\s+to|look\s+at)|turn(?:\s+your\s+bibles?)?\s+to|pull\s+up|jump\s+to|show(?:\s+me)?|navigate\s+to|display)\s+/i;
 
-// Narrative / ambiguous phrases that MUST block accidental voice navigation
+// Narrative / sermon guardrail: blocks ordinary preaching sentences from firing navigation commands
 const NARRATIVE_BLOCK_RE =
-  /\b(?:told\s+his\s+disciples|next\s+town|next\s+city|next\s+village|next\s+day|next\s+week|next\s+morning|next\s+year|next\s+time|next\s+step|next\s+chapter\s+of\s+(?:your|our|my|their|his|her)\s+life|go\s+to\s+the\s+next\s+(?:place|room|house|level|stage|town)|open\s+(?:your|our|my)\s+(?:heart|eyes|mind|ears)|next\s+sunday|next\s+month|go\s+back\s+to\s+(?:egypt|work|school|home|bed)|previous\s+(?:sermon|week|message|sunday))\b/i;
+  /\b(?:told\s+(?:his|her|the)\s+(?:disciples|people|servants|friend|brother)|next\s+(?:town|city|village|day|week|morning|year|time|step|level|stage|sunday|month|house|room|place|generation)|next\s+chapter\s+of\s+(?:your|our|my|their|his|her)\s+life|go\s+to\s+the\s+next\s+(?:place|room|house|level|stage|town|city|village)|open\s+(?:your|our|my)\s+(?:heart|eyes|mind|ears|mouth|hands)|go\s+back\s+to\s+(?:egypt|work|school|home|bed|sin|the\s+world|sleep)|previous\s+(?:sermon|week|message|sunday|year|life|season)|moving\s+to\s+the\s+next\s+(?:point|section|topic|part|thing))\b/i;
 
 // Duplicate command suppression (prevents STT partial/final echo from firing twice)
 const recentCommands = new Map<string, number>();
@@ -89,12 +134,26 @@ export function resetVoiceCommandDedupe(): void {
   recentCommands.clear();
 }
 
+function normalizeCommandText(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[’‘]/g, "'")
+    .replace(LEAD_FILLERS, '')
+    .replace(TRAIL_FILLERS, '')
+    .replace(/[.!?,;:]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function detectVoiceNavCommand(rawUtterance: string): VoiceNavCommand | null {
   const clean = rawUtterance.trim();
-  if (!clean || clean.length < 4 || clean.length > 200) return null;
+  if (!clean || clean.length < 3 || clean.length > 220) return null;
 
   // Hard guardrail against ordinary preaching / narrative speech
   if (NARRATIVE_BLOCK_RE.test(clean)) return null;
+
+  const normalized = normalizeCommandText(clean);
+  if (!normalized) return null;
 
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
@@ -104,8 +163,7 @@ export function detectVoiceNavCommand(rawUtterance: string): VoiceNavCommand | n
     const prev = recentCommands.get(fingerprint);
     if (prev && now - prev < DEDUPE_WINDOW_MS) return true;
     recentCommands.set(fingerprint, now);
-    // Keep map tiny
-    if (recentCommands.size > 30) {
+    if (recentCommands.size > 40) {
       for (const [k, ts] of recentCommands.entries()) {
         if (now - ts > DEDUPE_WINDOW_MS * 2) recentCommands.delete(k);
       }
@@ -113,10 +171,10 @@ export function detectVoiceNavCommand(rawUtterance: string): VoiceNavCommand | n
     return false;
   };
 
-  // 1) Natural relative navigation commands ("next", "can we go next?", "go previous", "previous chapter", etc.)
+  // 1) Intent match against normalized conversational command sentence (plus raw stripped form)
   for (const pat of STRICT_COMMAND_PATTERNS) {
-    if (pat.regex.test(clean)) {
-      const fp = `${pat.action}::${clean.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+    if (pat.regex.test(normalized)) {
+      const fp = `${pat.action}::${normalized.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
       if (isDuplicate(fp)) return null;
       return {
         id: makeId(pat.action),
@@ -124,19 +182,45 @@ export function detectVoiceNavCommand(rawUtterance: string): VoiceNavCommand | n
         confidence: pat.confidence,
         spokenText: clean,
         reason: pat.reason,
-        ambiguous: pat.confidence < 90,
+        ambiguous: Boolean(pat.ambiguous || pat.confidence < 85),
         detectedAt: nowIso,
       };
     }
   }
 
-  // 2) Explicit "goto reference" commands ("let's read Philippians 4:13", "open Genesis 21:4", "take me to Psalm 23", "open GEN 21 4")
+  // 2) Short trailing command inside a compound sentence like "Okay everyone, let's go to the next verse."
+  const clauses = clean
+    .split(/[.!?;]+|\s+and\s+|\s+so\s+/i)
+    .map((c) => normalizeCommandText(c))
+    .filter((c) => c.length >= 4 && c.length <= 64);
+
+  if (clauses.length > 1) {
+    const lastClause = clauses[clauses.length - 1];
+    if (!NARRATIVE_BLOCK_RE.test(lastClause)) {
+      for (const pat of STRICT_COMMAND_PATTERNS) {
+        if (pat.regex.test(lastClause)) {
+          const fp = `clause::${pat.action}::${lastClause.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+          if (isDuplicate(fp)) return null;
+          return {
+            id: makeId(`c-${pat.action}`),
+            action: pat.action,
+            confidence: Math.min(pat.confidence, 82),
+            spokenText: clean,
+            reason: `${pat.reason} (detected at end of sentence — confirm?)`,
+            ambiguous: true,
+            detectedAt: nowIso,
+          };
+        }
+      }
+    }
+  }
+
+  // 3) Explicit "goto reference" commands ("let's read Philippians 4:13", "can we open Genesis chapter 21", "take me to John 3:16")
   const cueMatch = clean.match(GOTO_CUE_RE);
   if (cueMatch && cueMatch.index !== undefined) {
     const afterCue = clean.slice(cueMatch.index + cueMatch[0].length).replace(/[.!?,]+$/, '').trim();
     const refs = detectSpokenReferences(clean);
 
-    // Also try strict abbreviated parser directly on text right after the cue ("open GEN 21 4")
     if (refs.length === 0) {
       const parsed = parseBibleReference(afterCue);
       if (parsed) {
@@ -164,7 +248,7 @@ export function detectVoiceNavCommand(rawUtterance: string): VoiceNavCommand | n
     if (refs.length === 1 && refs[0].confidence >= 82) {
       const r = refs[0];
       const distance = r.startIndex - cueMatch.index;
-      if (distance >= 0 && distance <= 44) {
+      if (distance >= 0 && distance <= 48) {
         const label = r.isChapterOnly
           ? `${r.book} ${r.chapter}`
           : r.verseEnd > r.verseStart
@@ -191,7 +275,6 @@ export function detectVoiceNavCommand(rawUtterance: string): VoiceNavCommand | n
       }
     }
 
-    // Multiple refs in one navigation cue -> ask operator confirmation instead of guessing
     if (refs.length > 1) {
       const r = refs[0];
       const label = `${r.book} ${r.chapter}:${r.verseStart}`;
@@ -213,7 +296,6 @@ export function detectVoiceNavCommand(rawUtterance: string): VoiceNavCommand | n
       };
     }
 
-    // Book name without chapter/verse (e.g. "open Romans") -> ask operator confirmation rather than guessing chapter 1
     if (refs.length === 0 && afterCue) {
       const bookOnly = validateAndCanonicalizeBook(afterCue);
       if (bookOnly) {

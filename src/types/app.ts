@@ -8,7 +8,7 @@ export type DetectionStatus =
   | 'paused'
   | 'interrupted';
 
-export type OperatorMode = 'assisted' | 'automatic';
+export type OperatorMode = 'assisted' | 'automatic' | 'manual';
 
 export type DetectionType =
   | 'exact_reference'
@@ -143,6 +143,8 @@ export type VoiceNavAction =
   | 'prev-verse'
   | 'next-chapter'
   | 'prev-chapter'
+  | 'next-slide'
+  | 'prev-slide'
   | 'prev-passage'
   | 'goto-reference';
 
@@ -163,6 +165,13 @@ export interface VoiceNavCommand {
   detectedAt: string;
 }
 
+export interface RemoteDeviceInfo {
+  id: string;
+  label: string;
+  ip: string;
+  connectedAt: string;
+}
+
 export interface RemoteHostInfo {
   hostSupported: boolean;
   enabled: boolean;
@@ -171,7 +180,64 @@ export interface RemoteHostInfo {
   primaryUrl: string;
   qrDataUrl: string;
   pairingCode: string;
+  passwordEnabled: boolean;
+  expiresAt: string | null;
   connectedClients: number;
+  devices: RemoteDeviceInfo[];
+}
+
+export type OutputStatus = 'connected' | 'disconnected' | 'not-configured' | 'error';
+
+export interface NdiStatusInfo {
+  status: OutputStatus;
+  available: boolean;
+  sdkDetected: boolean;
+  nodeAddonInstalled: boolean;
+  ffmpegNdiSupported: boolean;
+  summary: string;
+  installSteps: string[];
+}
+
+export interface StageNote {
+  id: string;
+  text: string;
+  highlighted: boolean;
+  completed: boolean;
+  author: 'operator' | 'remote';
+  updatedAt: string;
+}
+
+export interface StageTimerState {
+  mode: 'countdown' | 'countup';
+  durationSec: number; // configured target duration for countdown
+  elapsedSec: number; // accumulated elapsed seconds when paused/stopped
+  running: boolean;
+  startedAtMs: number | null; // epoch ms when last started
+  warn1Sec: number; // amber warning threshold remaining (default 300s = 5 min)
+  warn2Sec: number; // red urgent threshold remaining (default 60s = 1 min)
+}
+
+export interface StageDisplayConfig {
+  showClock: boolean;
+  clockFormat: '12h' | '24h';
+  showTimer: boolean;
+  showCurrentRef: boolean;
+  showCurrentText: boolean;
+  showUpcoming: boolean;
+  showNotes: boolean;
+}
+
+export interface StageDisplayState {
+  config: StageDisplayConfig;
+  timer: StageTimerState;
+  notes: StageNote[];
+  currentScripture: LiveOutputState['scripture'];
+  upcomingScripture: {
+    reference: string;
+    translation: string;
+    text: string;
+  } | null;
+  updatedAt: number;
 }
 
 export interface RemoteSyncSnapshot {
@@ -183,6 +249,7 @@ export interface RemoteSyncSnapshot {
   books: string[];
   searchResults?: BibleVerse[];
   searchQuery?: string;
+  stageNotes?: StageNote[];
   updatedAt: number;
 }
 
@@ -199,6 +266,9 @@ export type RemoteCommandType =
   | 'screen-on'
   | 'screen-off'
   | 'switch-translation'
+  | 'stage-note-add'
+  | 'stage-note-toggle'
+  | 'stage-note-delete'
   | 'request-state';
 
 export interface RemoteCommand {
@@ -210,6 +280,9 @@ export interface RemoteCommand {
   chapter?: number;
   verseStart?: number;
   verseEnd?: number;
+  noteId?: string;
+  noteText?: string;
+  noteHighlighted?: boolean;
 }
 
 export interface AppPreferences {
