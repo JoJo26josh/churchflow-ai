@@ -9,6 +9,11 @@ import {
   MonitorPlay,
   Radio,
   Search,
+  Sparkles,
+  Star,
+  Check,
+  X,
+  BookOpen,
   Tv,
   WifiOff,
 } from 'lucide-react';
@@ -530,6 +535,159 @@ export const RemoteControlPage: React.FC = () => {
               Screen OFF
             </button>
           </div>
+        </section>
+
+        {/* AI Scripture Detection (Live synced from laptop — zero refresh needed) */}
+        <section
+          aria-label="AI Scripture Detection"
+          className="rounded-2xl border border-amber-400/35 bg-amber-400/[0.04] p-4 space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+              <span className="text-xs font-semibold uppercase tracking-wider text-amber-200">
+                AI Scripture Detection
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {sync?.activeTopic && (
+                <span className="rounded border border-purple-400/40 bg-purple-500/15 px-1.5 py-0.5 font-mono text-[9.5px] text-purple-200">
+                  {sync.activeTopic}
+                </span>
+              )}
+              <span className="font-mono text-[9.5px] text-amber-200/80">
+                {sync?.aiDetections?.length || 0} live
+              </span>
+            </div>
+          </div>
+
+          {!sync?.aiDetections || sync.aiDetections.length === 0 ? (
+            <p className="text-xs text-slate-400">
+              Live suggestions from the preacher&apos;s speech appear here automatically as ChurchFlow AI detects references and stories.
+            </p>
+          ) : (
+            <div className="max-h-72 overflow-y-auto space-y-2">
+              {sync.aiDetections.map((det) => {
+                const isDisplayed =
+                  sync.displayed?.reference === det.reference && sync.projectionOn;
+                const isFav = (sync.favorites || []).includes(
+                  `${det.translation.toUpperCase()}::${det.reference.toLowerCase()}`
+                );
+                const statusLabel = isDisplayed ? 'DISPLAYED' : det.status.toUpperCase();
+                const statusCls = isDisplayed
+                  ? 'border-emerald-500/45 bg-emerald-500/20 text-emerald-200'
+                  : det.status === 'approved'
+                    ? 'border-sky-400/45 bg-sky-500/20 text-sky-200'
+                    : det.status === 'rejected'
+                      ? 'border-red-500/40 bg-red-500/15 text-red-200'
+                      : 'border-amber-400/50 bg-amber-400/20 text-amber-100';
+                const kindLabel =
+                  det.detectionType === 'exact_reference'
+                    ? 'EXPLICIT REF'
+                    : det.detectionType === 'bible_story'
+                      ? 'AI STORY'
+                      : det.detectionType === 'exact_quotation'
+                        ? 'QUOTATION'
+                        : 'CONTEXT';
+                return (
+                  <div
+                    key={det.id}
+                    className={`rounded-xl border p-3 space-y-2 ${
+                      det.status === 'rejected'
+                        ? 'border-charcoal-750 bg-charcoal-950/60 opacity-60'
+                        : 'border-amber-400/35 bg-charcoal-950'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-semibold text-amber-200">
+                          {det.reference}{' '}
+                          <span className="font-mono text-[9.5px] text-indigo-300">{det.translation}</span>
+                        </span>
+                        <span className="rounded border border-yellow-400/40 bg-yellow-400/10 px-1.5 py-0.5 font-mono text-[9px] text-yellow-200">
+                          {kindLabel}
+                        </span>
+                        <span className="font-mono text-[9.5px] text-emerald-300">{det.confidence}%</span>
+                      </div>
+                      <span className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${statusCls}`}>
+                        {statusLabel}
+                      </span>
+                    </div>
+
+                    {det.storyOrTopic && (
+                      <div className="font-mono text-[9.5px] text-purple-200">
+                        Topic/Story: {det.storyOrTopic}
+                      </div>
+                    )}
+                    <p className="line-clamp-2 font-serif text-xs text-slate-200">{det.text}</p>
+                    <p className="text-[10.5px] text-slate-400">{det.reason}</p>
+
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={conn !== 'connected' || sync.operatorMode === 'manual'}
+                        onClick={() => sendCommand({ type: 'approve-detection', detectionId: det.id })}
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 text-[10.5px] font-semibold text-emerald-200 disabled:opacity-40"
+                      >
+                        <Check className="h-3 w-3" />
+                        Approve
+                      </button>
+                      <button
+                        type="button"
+                        disabled={conn !== 'connected'}
+                        onClick={() => sendCommand({ type: 'reject-detection', detectionId: det.id })}
+                        className="inline-flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-500/15 px-2 py-1 text-[10.5px] text-red-200 disabled:opacity-40"
+                      >
+                        <X className="h-3 w-3" />
+                        Reject
+                      </button>
+                      <button
+                        type="button"
+                        disabled={conn !== 'connected'}
+                        onClick={() => sendCommand({ type: 'display-detection', detectionId: det.id })}
+                        className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[10.5px] font-semibold text-white disabled:opacity-40"
+                      >
+                        <MonitorPlay className="h-3 w-3" />
+                        Display
+                      </button>
+                      <button
+                        type="button"
+                        disabled={conn !== 'connected'}
+                        onClick={() => sendCommand({ type: 'open-detection', detectionId: det.id })}
+                        className="inline-flex items-center gap-1 rounded-lg border border-charcoal-600 bg-charcoal-850 px-2 py-1 text-[10.5px] text-slate-200 disabled:opacity-40"
+                      >
+                        <BookOpen className="h-3 w-3" />
+                        Open
+                      </button>
+                      <button
+                        type="button"
+                        disabled={conn !== 'connected'}
+                        onClick={() =>
+                          sendCommand({
+                            type: 'toggle-favorite',
+                            detectionId: det.id,
+                            book: det.book,
+                            chapter: det.chapter,
+                            verseStart: det.verseStart,
+                            verseEnd: det.verseEnd,
+                            translation: det.translation,
+                          })
+                        }
+                        aria-label={isFav ? `Remove ${det.reference} from favourites` : `Add ${det.reference} to favourites`}
+                        className={`ml-auto rounded-lg border p-1.5 disabled:opacity-40 ${
+                          isFav
+                            ? 'border-amber-400/50 bg-amber-400/20 text-amber-300'
+                            : 'border-charcoal-600 bg-charcoal-850 text-slate-400 hover:text-amber-300'
+                        }`}
+                      >
+                        <Star className={`h-3 w-3 ${isFav ? 'fill-amber-300' : ''}`} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </section>
 
         {/* Search for Scripture */}

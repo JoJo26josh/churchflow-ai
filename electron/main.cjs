@@ -10,6 +10,7 @@ if (!app.requestSingleInstanceLock()) {
 let mainWindow = null;
 let projectorWindow = null;
 let stageWindow = null;
+const outputWindows = new Map();
 let lastLiveState = null;
 
 function getConfigFile() {
@@ -88,30 +89,58 @@ function createMainWindow() {
   });
 }
 
-function openProjectorOnDisplay(displayId) {
+function resolveTargetDisplay(displayId) {
   const allDisplays = screen.getAllDisplays();
   const primary = screen.getPrimaryDisplay();
-  const target =
+  return (
     (typeof displayId === 'number' && allDisplays.find((d) => d.id === displayId)) ||
     allDisplays.find((d) => d.id !== primary.id) ||
-    primary;
+    primary
+  );
+}
 
-  if (projectorWindow && !projectorWindow.isDestroyed()) {
-    projectorWindow.setBounds(target.bounds);
-    if (target.id !== primary.id) projectorWindow.setFullScreen(true);
-    projectorWindow.focus();
-    return target.id;
+function broadcastDisplaysChanged() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const primaryId = screen.getPrimaryDisplay().id;
+  const list = screen.getAllDisplays().map((d) => ({
+    id: d.id,
+    label: d.label || `Display ${d.id}`,
+    bounds: d.bounds,
+    isPrimary: d.id === primaryId,
+  }));
+  mainWindow.webContents.send('churchflow:displays-changed', list);
+}
+
+function openOrFocusOutputWindow(opts) {
+  const outputId = String(opts?.outputId || 'main-projector');
+  const route = opts?.route === 'stage' ? '/stage' : `/output?outputId=${encodeURIComponent(outputId)}`;
+  const fullscreen = opts?.fullscreen !== false;
+  const alwaysOnTop = opts?.alwaysOnTop !== undefined ? Boolean(opts.alwaysOnTop) : opts?.route !== 'stage';
+  const title = String(opts?.name || (opts?.route === 'stage' ? 'ChurchFlow AI — Stage Display' : 'ChurchFlow AI — Projector Output'));
+  const target = resolveTargetDisplay(opts?.displayId);
+  const isPrimary = target.id === screen.getPrimaryDisplay().id;
+
+  const existing = outputWindows.get(outputId);
+  if (existing && !existing.isDestroyed()) {
+    existing.setBounds(target.bounds);
+    existing.setFullScreen(fullscreen && (!isPrimary || opts?.forceFullscreenPrimary !== false));
+    existing.setAlwaysOnTop(alwaysOnTop, alwaysOnTop ? 'screen-saver' : 'normal');
+    existing.show();
+    existing.focus();
+    return { ok: true, displayId: target.id, outputId };
   }
 
-  projectorWindow = new BrowserWindow({
+  const useFullscreen = fullscreen && (!isPrimary || opts?.forceFullscreenPrimary === true);
+  const win = new BrowserWindow({
     x: target.bounds.x,
     y: target.bounds.y,
-    width: target.id !== primary.id ? target.bounds.width : 1280,
-    height: target.id !== primary.id ? target.bounds.height : 720,
-    fullscreen: target.id !== primary.id,
-    frame: target.id === primary.id,
-    backgroundColor: '#000000',
-    title: 'ChurchFlow AI — Projector Output',
+    width: useFullscreen ? target.bounds.width : Math.min(1280, target.bounds.width),
+    height: useFullscreen ? target.bounds.height : Math.min(720, target.bounds.height),
+    fullscreen: useFullscreen,
+    frame: !useFullscreen,
+    alwaysOnTop,
+    backgroundColor: opts?.route === 'stage' ? '#05080f' : '#000000',
+    title,
     icon: path.join(__dirname, 'assets', 'icon.png'),
     autoHideMenuBar: true,
     webPreferences: {
@@ -122,18 +151,40 @@ function openProjectorOnDisplay(displayId) {
     },
   });
 
-  projectorWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), { hash: '/output' });
+  if (alwaysOnTop) {
+    // 'screen-saver' level keeps Windows taskbar & ordinary windows behind active projection
+    win.setAlwaysOnTop(true, 'screen-saver');
+  }
+  win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), { hash: route });
 
-  projectorWindow.webContents.on('did-finish-load', () => {
-    if (lastLiveState && projectorWindow && !projectorWindow.isDestroyed()) {
-      projectorWindow.webContents.send('churchflow:live-state', lastLiveState);
+  win.webContents.on('did-finish-load', () => {
+    if (lastLiveState && !win.isDestroyed()) {
+      win.webContents.send('churchflow:live-state', lastLiveState);
     }
   });
 
-  projectorWindow.on('closed', () => {
-    projectorWindow = null;
+  win.on('closed', () => {
+    outputWindows.delete(outputId);
+    if (outputId === 'main-projector') projectorWindow = null;
+    if (outputId === 'stage-monitor') stageWindow = null;
   });
-  return target.id;
+
+  outputWindows.set(outputId, win);
+  if (outputId === 'main-projector') projectorWindow = win;
+  if (outputId === 'stage-monitor') stageWindow = win;
+  return { ok: true, displayId: target.id, outputId };
+}
+
+function openProjectorOnDisplay(displayId) {
+  const res = openOrFocusOutputWindow({
+    outputId: 'main-projector',
+    displayId,
+    route: 'output',
+    fullscreen: true,
+    alwaysOnTop: true,
+    name: 'ChurchFlow AI — Main Congregation Projector',
+  });
+  return res.displayId;
 }
 
 app.whenReady().then(() => {
@@ -160,6 +211,22 @@ app.whenReady().then(() => {
   }
 
   createMainWindow();
+
+  screen.on('display-added', broadcastDisplaysChanged);
+  screen.on('display-removed', () => {
+    broadcastDisplaysChanged();
+    // Keep open outputs alive on valid displays when an external monitor disconnects
+    for (const [id, win] of outputWindows.entries()) {
+      if (!win || win.isDestroyed()) continue;
+      const target = resolveTargetDisplay(null);
+      if (win.isVisible()) {
+        win.setBounds(target.bounds);
+        if (lastLiveState) win.webContents.send('churchflow:live-state', lastLiveState);
+      }
+      if (id === 'main-projector') projectorWindow = win;
+    }
+  });
+  screen.on('display-metrics-changed', broadcastDisplaysChanged);
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
@@ -225,15 +292,48 @@ ipcMain.handle('churchflow:open-stage', (_ev, displayId) => {
 });
 
 ipcMain.handle('churchflow:close-stage', () => {
-  if (stageWindow && !stageWindow.isDestroyed()) {
-    stageWindow.close();
-    stageWindow = null;
+  const win = outputWindows.get('stage-monitor') || stageWindow;
+  if (win && !win.isDestroyed()) win.close();
+  outputWindows.delete('stage-monitor');
+  stageWindow = null;
+  return { ok: true };
+});
+
+ipcMain.handle('churchflow:open-output', (_ev, opts) => {
+  return openOrFocusOutputWindow(opts || {});
+});
+
+ipcMain.handle('churchflow:close-output', (_ev, outputId) => {
+  const id = String(outputId || '');
+  const win = outputWindows.get(id);
+  if (win && !win.isDestroyed()) win.close();
+  outputWindows.delete(id);
+  return { ok: true };
+});
+
+ipcMain.handle('churchflow:set-output-visible', (_ev, opts) => {
+  const id = String(opts?.outputId || 'main-projector');
+  const win = outputWindows.get(id);
+  if (!win || win.isDestroyed()) return { ok: false };
+  if (opts?.visible) {
+    win.show();
+    if (opts?.fullscreen !== false) win.setFullScreen(true);
+    if (opts?.alwaysOnTop !== undefined) {
+      win.setAlwaysOnTop(Boolean(opts.alwaysOnTop), opts.alwaysOnTop ? 'screen-saver' : 'normal');
+    }
+  } else {
+    win.hide();
   }
   return { ok: true };
 });
 
 ipcMain.on('churchflow:send-live-state', (_ev, state) => {
   lastLiveState = state;
+  for (const win of outputWindows.values()) {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('churchflow:live-state', state);
+    }
+  }
   if (projectorWindow && !projectorWindow.isDestroyed()) {
     projectorWindow.webContents.send('churchflow:live-state', state);
   }

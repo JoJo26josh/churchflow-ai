@@ -217,6 +217,51 @@ export interface RemoteHostInfo {
 
 export type OutputStatus = 'connected' | 'disconnected' | 'not-configured' | 'error';
 
+export type OutputType = 'congregation' | 'secondary' | 'stage' | 'external' | 'ndi';
+export type OutputMode = 'congregation' | 'duplicate' | 'independent' | 'stage';
+export type OutputFitMode = 'contain' | 'cover' | 'fill';
+export type OutputSizeMode = 'ratio' | 'pixels';
+export type OutputOrientation = 'landscape' | 'portrait';
+
+export interface OutputScreenConfig {
+  id: string;
+  name: string;
+  type: OutputType;
+  mode: OutputMode;
+  displayId: number | null;
+  enabled: boolean;
+  sizeMode: OutputSizeMode;
+  width: number; // physical ratio (e.g. 8, 10, 16, 4, 21) OR pixels (e.g. 1920)
+  height: number; // physical ratio (e.g. 6, 7, 9, 3) OR pixels (e.g. 1080)
+  orientation: OutputOrientation;
+  fitMode: OutputFitMode;
+  autoScale: boolean; // dynamically scale font size to output dimensions & verse length
+  scaleMultiplier: number; // manual multiplier 0.6..1.6 (preserved when autoScale is false)
+  alwaysOnTop: boolean;
+  fullscreen: boolean;
+  duplicateOfId?: string | null;
+  independentScripture?: LiveOutputState['scripture'];
+}
+
+export type RemoteDetectionStatus = 'new' | 'pending' | 'approved' | 'rejected' | 'displayed';
+
+export interface RemoteDetectionItem {
+  id: string;
+  reference: string;
+  book: string;
+  chapter: number;
+  verseStart: number;
+  verseEnd: number;
+  translation: string;
+  text: string;
+  detectionType: DetectionType;
+  confidence: number;
+  reason: string;
+  status: RemoteDetectionStatus;
+  storyOrTopic?: string;
+  detectedAt: string;
+}
+
 export interface NdiStatusInfo {
   status: OutputStatus;
   available: boolean;
@@ -279,6 +324,10 @@ export interface RemoteSyncSnapshot {
   searchResults?: BibleVerse[];
   searchQuery?: string;
   stageNotes?: StageNote[];
+  aiDetections?: RemoteDetectionItem[];
+  activeTopic?: string;
+  operatorMode?: OperatorMode;
+  favorites?: string[];
   updatedAt: number;
 }
 
@@ -298,6 +347,11 @@ export type RemoteCommandType =
   | 'stage-note-add'
   | 'stage-note-toggle'
   | 'stage-note-delete'
+  | 'approve-detection'
+  | 'reject-detection'
+  | 'display-detection'
+  | 'open-detection'
+  | 'toggle-favorite'
   | 'request-state';
 
 export interface RemoteCommand {
@@ -307,6 +361,7 @@ export interface RemoteCommand {
   translation?: string;
   book?: string;
   chapter?: number;
+  detectionId?: string;
   verseStart?: number;
   verseEnd?: number;
   noteId?: string;
@@ -362,6 +417,25 @@ export interface ChurchFlowDesktopBridge {
   getDisplays: () => Promise<DesktopDisplayInfo[]>;
   openProjector: (displayId?: number) => Promise<{ ok: boolean; displayId?: number }>;
   closeProjector: () => Promise<{ ok: boolean }>;
+  openStage: (displayId?: number) => Promise<{ ok: boolean; displayId?: number }>;
+  closeStage: () => Promise<{ ok: boolean }>;
+  openOutput: (opts: {
+    outputId: string;
+    displayId?: number | null;
+    route: 'output' | 'stage';
+    fullscreen?: boolean;
+    alwaysOnTop?: boolean;
+    forceFullscreenPrimary?: boolean;
+    name?: string;
+  }) => Promise<{ ok: boolean; displayId?: number; outputId?: string }>;
+  closeOutput: (outputId: string) => Promise<{ ok: boolean }>;
+  setOutputVisible: (opts: {
+    outputId: string;
+    visible: boolean;
+    fullscreen?: boolean;
+    alwaysOnTop?: boolean;
+  }) => Promise<{ ok: boolean }>;
+  onDisplaysChanged: (cb: (displays: DesktopDisplayInfo[]) => void) => () => void;
   sendLiveState: (state: LiveOutputState) => void;
   onLiveState: (cb: (state: LiveOutputState) => void) => () => void;
   getAiStatus: () => Promise<AiProviderStatus>;

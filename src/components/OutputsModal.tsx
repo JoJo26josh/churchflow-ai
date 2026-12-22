@@ -17,16 +17,34 @@ import {
   Clock,
   Tv,
   Globe,
+  CopyPlus,
+  Pin,
+  Maximize2,
 } from 'lucide-react';
 import {
   computeTimerDisplay,
   formatDurationMMSS,
   makeStageNote,
 } from '../engines/stageSync';
+import {
+  ASPECT_PRESETS,
+  createNewOutputConfig,
+  formatOutputDimensions,
+  getEffectiveOutputDimensions,
+} from '../services/outputsStore';
+import { SlideCanvas } from './SlideCanvas';
 import type {
   DesktopDisplayInfo,
+  LiveOutputState,
   NdiStatusInfo,
+  OutputFitMode,
+  OutputMode,
+  OutputOrientation,
+  OutputScreenConfig,
+  OutputSizeMode,
   OutputStatus,
+  OutputType,
+  ScriptureTheme,
   StageDisplayState,
   StageNote,
 } from '../types/app';
@@ -36,12 +54,19 @@ interface OutputsModalProps {
   initialTab?: 'outputs' | 'stage';
   onClose: () => void;
   displays: DesktopDisplayInfo[];
+  outputs: OutputScreenConfig[];
+  onUpdateOutputs: (next: OutputScreenConfig[]) => void;
+  liveScripture: LiveOutputState['scripture'];
+  stagedScripture: LiveOutputState['scripture'];
+  activeTheme: ScriptureTheme;
   projectionOn: boolean;
   screenOn: boolean;
   ndiStatus: NdiStatusInfo | null;
   ndiLoading: boolean;
   stageState: StageDisplayState;
   onUpdateStage: (next: StageDisplayState) => void;
+  onOpenOutput: (cfg: OutputScreenConfig) => void;
+  onCloseOutput: (outputId: string) => void;
   onOpenCongregation: (displayId?: number) => void;
   onOpenStage: () => void;
   onRefreshNdi: () => void;
@@ -60,18 +85,26 @@ export const OutputsModal: React.FC<OutputsModalProps> = ({
   initialTab = 'outputs',
   onClose,
   displays,
+  outputs,
+  onUpdateOutputs,
+  liveScripture,
+  stagedScripture,
+  activeTheme,
   projectionOn,
   screenOn,
   ndiStatus,
   ndiLoading,
   stageState,
   onUpdateStage,
+  onOpenOutput,
+  onCloseOutput,
   onOpenCongregation,
   onOpenStage,
   onRefreshNdi,
   notify,
 }) => {
   const [tab, setTab] = useState<'outputs' | 'stage'>(initialTab);
+  const [selectedOutputId, setSelectedOutputId] = useState<string>(outputs[0]?.id || 'main-projector');
   const [noteInput, setNoteInput] = useState('');
   const [noteHighlight, setNoteHighlight] = useState(false);
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
@@ -199,86 +232,513 @@ export const OutputsModal: React.FC<OutputsModalProps> = ({
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
           {tab === 'outputs' ? (
             <>
-              {/* A. Congregation Display */}
-              <div className="rounded-xl border border-charcoal-700 bg-charcoal-850 p-4 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Tv className="h-4 w-4 text-emerald-400" />
-                    <span className="text-sm font-semibold text-white">Congregation Display</span>
-                    <span className={`rounded-full border px-2 py-0.5 font-mono text-[9.5px] font-semibold ${STATUS_BADGE[congStatus].cls}`}>
-                      {projectionOn && screenOn ? 'Connected' : !screenOn ? 'Screen OFF' : 'Standby'}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => copyUrl(congregationUrl, 'Congregation')}
-                      className="inline-flex items-center gap-1 rounded-lg border border-charcoal-600 bg-charcoal-900 px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
-                    >
-                      <Copy className="h-3 w-3" />
-                      Copy URL
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onOpenCongregation()}
-                      className="inline-flex items-center gap-1 rounded-lg bg-gradient-to-r from-accent-blue to-purple-600 px-3 py-1 text-[11px] font-semibold text-white hover:brightness-110"
-                    >
-                      <ExternalLink className="h-3 w-3" />
-                      Open Projector
-                    </button>
-                  </div>
-                </div>
-                <p className="text-[11.5px] text-slate-400">
-                  Main projector/browser output (<code className="font-mono text-indigo-300">/#/output</code>). Displays approved Bible scriptures only — completely isolated from private stage notes, clocks, and timers.
-                </p>
-              </div>
+              {/* Multi-Output Management List & Custom Sizing */}
+              {(() => {
+                const activeOut = outputs.find((o) => o.id === selectedOutputId) || outputs[0];
+                const patchOut = (id: string, patch: Partial<OutputScreenConfig>) =>
+                  onUpdateOutputs(outputs.map((o) => (o.id === id ? { ...o, ...patch } : o)));
+                const addOut = () => {
+                  const created = createNewOutputConfig(
+                    { name: `Projector ${outputs.length + 1}`, mode: 'duplicate', type: 'secondary' },
+                    outputs.length + 1
+                  );
+                  onUpdateOutputs([...outputs, created]);
+                  setSelectedOutputId(created.id);
+                  notify(`Added "${created.name}".`, 'success');
+                };
+                const dupOut = (src: OutputScreenConfig) => {
+                  const created = createNewOutputConfig(
+                    { ...src, name: `${src.name} (Copy)`, duplicateOfId: src.id },
+                    outputs.length + 1
+                  );
+                  onUpdateOutputs([...outputs, created]);
+                  setSelectedOutputId(created.id);
+                  notify(`Duplicated "${src.name}".`, 'success');
+                };
+                const removeOut = (id: string) => {
+                  if (outputs.length <= 1) return;
+                  onCloseOutput(id);
+                  const next = outputs.filter((o) => o.id !== id);
+                  onUpdateOutputs(next);
+                  setSelectedOutputId(next[0].id);
+                  notify('Removed output screen.', 'info');
+                };
+                const eff = activeOut ? getEffectiveOutputDimensions(activeOut) : { w: 16, h: 9 };
+                const previewScripture =
+                  activeOut?.mode === 'independent' && activeOut.independentScripture
+                    ? activeOut.independentScripture
+                    : liveScripture || stagedScripture;
 
-              {/* B. Stage Display */}
-              <div className="rounded-xl border border-amber-400/30 bg-amber-500/[0.04] p-4 space-y-2.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Clock className="h-4 w-4 text-amber-300" />
-                    <span className="text-sm font-semibold text-white">Stage Display (Private)</span>
-                    <span className="rounded-full border border-amber-400/40 bg-amber-400/15 px-2 py-0.5 font-mono text-[9.5px] font-semibold text-amber-200">
-                      Stage Only
-                    </span>
+                return (
+                  <div className="space-y-4">
+                    <div className="rounded-xl border border-charcoal-700 bg-charcoal-850 p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <Tv className="h-4 w-4 text-emerald-400" />
+                            <span className="text-sm font-semibold text-white">
+                              Multiple Screen Outputs ({outputs.length})
+                            </span>
+                            <span className={`rounded-full border px-2 py-0.5 font-mono text-[9.5px] font-semibold ${STATUS_BADGE[congStatus].cls}`}>
+                              {projectionOn && screenOn ? 'Projection ON' : !screenOn ? 'Screen OFF' : 'Standby'}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-slate-400">
+                            Configure simultaneous congregation projectors, duplicates, independent screens, portrait/ultrawide LED walls, and private stage monitors.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={addOut}
+                          className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-indigo-500"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          Add Output
+                        </button>
+                      </div>
+
+                      {/* Output cards list */}
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {outputs.map((o) => {
+                          const isSel = activeOut?.id === o.id;
+                          const isStage = o.mode === 'stage' || o.type === 'stage';
+                          const outUrl = isStage ? stageUrl : `${baseUrl}#/output?outputId=${encodeURIComponent(o.id)}`;
+                          return (
+                            <div
+                              key={o.id}
+                              onClick={() => setSelectedOutputId(o.id)}
+                              className={`cursor-pointer rounded-xl border p-3 transition-colors space-y-2 ${
+                                isSel
+                                  ? 'border-indigo-400 bg-indigo-500/10'
+                                  : 'border-charcoal-700 bg-charcoal-950 hover:border-charcoal-600'
+                              }`}
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="truncate text-xs font-semibold text-white">{o.name}</span>
+                                    <span
+                                      className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] uppercase ${
+                                        isStage
+                                          ? 'border-amber-400/45 bg-amber-400/15 text-amber-200'
+                                          : o.mode === 'independent'
+                                            ? 'border-purple-400/45 bg-purple-400/15 text-purple-200'
+                                            : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                                      }`}
+                                    >
+                                      {o.mode}
+                                    </span>
+                                  </div>
+                                  <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+                                    {formatOutputDimensions(o)} · {o.orientation} · {o.fitMode}
+                                    {o.alwaysOnTop ? ' · Top' : ''}
+                                  </div>
+                                </div>
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Enable ${o.name}`}
+                                  checked={o.enabled}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={(e) => patchOut(o.id, { enabled: e.target.checked })}
+                                  className="mt-0.5 accent-emerald-500"
+                                />
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onOpenOutput(o);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded bg-indigo-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-indigo-500"
+                                >
+                                  <ExternalLink className="h-2.5 w-2.5" />
+                                  Open
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    copyUrl(outUrl, o.name);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded border border-charcoal-600 bg-charcoal-900 px-1.5 py-0.5 text-[10px] text-slate-300 hover:text-white"
+                                >
+                                  <Copy className="h-2.5 w-2.5" />
+                                  URL
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    dupOut(o);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded border border-charcoal-600 bg-charcoal-900 px-1.5 py-0.5 text-[10px] text-slate-300 hover:text-white"
+                                  title="Duplicate output"
+                                >
+                                  <CopyPlus className="h-2.5 w-2.5" />
+                                  Dup
+                                </button>
+                                {outputs.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      removeOut(o.id);
+                                    }}
+                                    aria-label={`Remove ${o.name}`}
+                                    className="ml-auto rounded border border-red-500/35 bg-red-500/10 p-1 text-red-300 hover:bg-red-500/20"
+                                  >
+                                    <Trash2 className="h-2.5 w-2.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Selected Output Configuration & Live Aspect Preview */}
+                    {activeOut && (
+                      <div className="rounded-xl border border-charcoal-700 bg-charcoal-850 p-4 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
+                            Configure: {activeOut.name}
+                          </span>
+                          <span className="font-mono text-[10px] text-slate-400">
+                            Effective {eff.w} × {eff.h} ({(eff.w / eff.h).toFixed(2)}:1)
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                          <div>
+                            <label className="mb-1 block text-[10.5px] text-slate-400">Output Name</label>
+                            <input
+                              type="text"
+                              aria-label="Output Name"
+                              value={activeOut.name}
+                              onChange={(e) => patchOut(activeOut.id, { name: e.target.value })}
+                              className="w-full rounded-lg border border-charcoal-600 bg-charcoal-950 px-2.5 py-1.5 text-xs text-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="mb-1 block text-[10.5px] text-slate-400">Output Type</label>
+                            <select
+                              aria-label="Output Type"
+                              value={activeOut.type}
+                              onChange={(e) => {
+                                const t = e.target.value as OutputType;
+                                patchOut(activeOut.id, {
+                                  type: t,
+                                  mode: t === 'stage' ? 'stage' : activeOut.mode === 'stage' ? 'congregation' : activeOut.mode,
+                                });
+                              }}
+                              className="w-full rounded-lg border border-charcoal-600 bg-charcoal-950 px-2.5 py-1.5 text-xs text-white"
+                            >
+                              <option value="congregation">Main Congregation Projector</option>
+                              <option value="secondary">Secondary Projector</option>
+                              <option value="stage">Stage Display (Private)</option>
+                              <option value="external">External Monitor / LED Wall</option>
+                              <option value="ndi">NDI Output (Requires Runtime)</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="mb-1 block text-[10.5px] text-slate-400">Output Mode</label>
+                            <select
+                              aria-label="Output Mode"
+                              value={activeOut.mode}
+                              onChange={(e) => patchOut(activeOut.id, { mode: e.target.value as OutputMode })}
+                              className="w-full rounded-lg border border-charcoal-600 bg-charcoal-950 px-2.5 py-1.5 text-xs text-white"
+                            >
+                              <option value="congregation">Congregation Output</option>
+                              <option value="duplicate">Duplicate Main Output</option>
+                              <option value="independent">Independent Output</option>
+                              <option value="stage">Stage Output (Private Notes)</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        {activeOut.mode === 'independent' && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-purple-400/35 bg-purple-500/10 px-3 py-2 text-[11px]">
+                            <span className="text-purple-100">
+                              Assigned scripture:{' '}
+                              <strong>{activeOut.independentScripture?.reference || 'None (follows main until assigned)'}</strong>
+                            </span>
+                            <div className="flex gap-1.5">
+                              <button
+                                type="button"
+                                disabled={!stagedScripture && !liveScripture}
+                                onClick={() => {
+                                  const s = stagedScripture || liveScripture;
+                                  if (s) {
+                                    patchOut(activeOut.id, { independentScripture: s });
+                                    notify(`Assigned ${s.reference} to ${activeOut.name}.`, 'success');
+                                  }
+                                }}
+                                className="rounded bg-purple-600 px-2.5 py-1 font-semibold text-white hover:bg-purple-500 disabled:opacity-40"
+                              >
+                                Assign Current Scripture
+                              </button>
+                              {activeOut.independentScripture && (
+                                <button
+                                  type="button"
+                                  onClick={() => patchOut(activeOut.id, { independentScripture: null })}
+                                  className="rounded border border-purple-400/40 px-2 py-1 text-purple-200"
+                                >
+                                  Clear
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Custom Dimensions & Aspect Ratio */}
+                        <div className="rounded-lg border border-charcoal-700 bg-charcoal-950/70 p-3 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+                              Custom Screen Size &amp; Aspect Ratio
+                            </span>
+                            <div className="flex flex-wrap gap-1">
+                              {ASPECT_PRESETS.slice(0, 6).map((p) => (
+                                <button
+                                  key={p.label}
+                                  type="button"
+                                  onClick={() =>
+                                    patchOut(activeOut.id, {
+                                      sizeMode: p.sizeMode,
+                                      width: p.width,
+                                      height: p.height,
+                                      orientation: p.orientation,
+                                    })
+                                  }
+                                  className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] ${
+                                    activeOut.width === p.width && activeOut.height === p.height && activeOut.orientation === p.orientation
+                                      ? 'border-indigo-400 bg-indigo-500/20 text-white'
+                                      : 'border-charcoal-700 bg-charcoal-900 text-slate-400 hover:text-white'
+                                  }`}
+                                >
+                                  {p.width}×{p.height}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+                            <div>
+                              <label className="mb-1 block text-[10px] text-slate-400">Units</label>
+                              <select
+                                aria-label="Dimension Units"
+                                value={activeOut.sizeMode}
+                                onChange={(e) => patchOut(activeOut.id, { sizeMode: e.target.value as OutputSizeMode })}
+                                className="w-full rounded border border-charcoal-600 bg-charcoal-900 px-2 py-1 text-[11px] text-white"
+                              >
+                                <option value="ratio">Physical Ratio</option>
+                                <option value="pixels">Pixels (px)</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[10px] text-slate-400">Width</label>
+                              <input
+                                type="number"
+                                aria-label="Output Width"
+                                min={1}
+                                max={16000}
+                                step="any"
+                                value={activeOut.width}
+                                onChange={(e) => patchOut(activeOut.id, { width: Math.max(1, Number(e.target.value) || 1) })}
+                                className="w-full rounded border border-charcoal-600 bg-charcoal-900 px-2 py-1 text-[11px] text-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[10px] text-slate-400">Height</label>
+                              <input
+                                type="number"
+                                aria-label="Output Height"
+                                min={1}
+                                max={16000}
+                                step="any"
+                                value={activeOut.height}
+                                onChange={(e) => patchOut(activeOut.id, { height: Math.max(1, Number(e.target.value) || 1) })}
+                                className="w-full rounded border border-charcoal-600 bg-charcoal-900 px-2 py-1 text-[11px] text-white"
+                              />
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[10px] text-slate-400">Orientation</label>
+                              <select
+                                aria-label="Output Orientation"
+                                value={activeOut.orientation}
+                                onChange={(e) => patchOut(activeOut.id, { orientation: e.target.value as OutputOrientation })}
+                                className="w-full rounded border border-charcoal-600 bg-charcoal-900 px-2 py-1 text-[11px] text-white"
+                              >
+                                <option value="landscape">Landscape</option>
+                                <option value="portrait">Portrait</option>
+                              </select>
+                            </div>
+                            <div>
+                              <label className="mb-1 block text-[10px] text-slate-400">Fit Mode</label>
+                              <select
+                                aria-label="Output Fit Mode"
+                                value={activeOut.fitMode}
+                                onChange={(e) => patchOut(activeOut.id, { fitMode: e.target.value as OutputFitMode })}
+                                className="w-full rounded border border-charcoal-600 bg-charcoal-900 px-2 py-1 text-[11px] text-white"
+                              >
+                                <option value="contain">Contain</option>
+                                <option value="cover">Cover</option>
+                                <option value="fill">Fill</option>
+                              </select>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-4 pt-1 text-[11px] text-slate-300">
+                            <label className="flex cursor-pointer items-center gap-1.5">
+                              <input
+                                type="checkbox"
+                                checked={activeOut.autoScale}
+                                onChange={(e) => patchOut(activeOut.id, { autoScale: e.target.checked })}
+                                className="accent-indigo-500"
+                              />
+                              Auto-Scale Text
+                            </label>
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10.5px] text-slate-400">Scale</span>
+                              <input
+                                type="range"
+                                aria-label="Display Scale"
+                                min={0.6}
+                                max={1.6}
+                                step={0.05}
+                                value={activeOut.scaleMultiplier}
+                                onChange={(e) => patchOut(activeOut.id, { scaleMultiplier: Number(e.target.value) })}
+                                className="cf-slider w-24"
+                              />
+                              <span className="font-mono text-[10.5px] w-10">
+                                {Math.round(activeOut.scaleMultiplier * 100)}%
+                              </span>
+                            </div>
+                            <label className="flex cursor-pointer items-center gap-1.5">
+                              <Pin className="h-3 w-3 text-emerald-400" />
+                              <input
+                                type="checkbox"
+                                checked={activeOut.alwaysOnTop}
+                                onChange={(e) => patchOut(activeOut.id, { alwaysOnTop: e.target.checked })}
+                                className="accent-emerald-500"
+                              />
+                              Always on Top
+                            </label>
+                            <label className="flex cursor-pointer items-center gap-1.5">
+                              <Maximize2 className="h-3 w-3 text-sky-400" />
+                              <input
+                                type="checkbox"
+                                checked={activeOut.fullscreen}
+                                onChange={(e) => patchOut(activeOut.id, { fullscreen: e.target.checked })}
+                                className="accent-sky-500"
+                              />
+                              Auto Fullscreen
+                            </label>
+                          </div>
+
+                          {displays.length > 0 && (
+                            <div className="flex items-center gap-2 pt-1 text-[11px]">
+                              <span className="text-slate-400">Target Display:</span>
+                              <select
+                                aria-label="Target Physical Display"
+                                value={activeOut.displayId ?? ''}
+                                onChange={(e) =>
+                                  patchOut(activeOut.id, {
+                                    displayId: e.target.value ? Number(e.target.value) : null,
+                                  })
+                                }
+                                className="rounded border border-charcoal-600 bg-charcoal-900 px-2 py-1 text-[11px] text-white"
+                              >
+                                <option value="">Auto (Secondary / Extended if connected)</option>
+                                {displays.map((d) => (
+                                  <option key={d.id} value={d.id}>
+                                    {d.label || `Display ${d.id}`} ({d.bounds.width}×{d.bounds.height}) {d.isPrimary ? '[Primary]' : '[Extended]'}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Live Scaled Aspect-Ratio Output Preview */}
+                        <div className="flex flex-col items-center gap-1.5 rounded-lg border border-charcoal-750 bg-black/80 p-3">
+                          <span className="font-mono text-[9.5px] uppercase tracking-wider text-slate-400">
+                            Live Output Preview · {activeOut.name} ({formatOutputDimensions(activeOut)})
+                          </span>
+                          {activeOut.mode === 'stage' || activeOut.type === 'stage' ? (
+                            <div
+                              className="flex flex-col items-center justify-center rounded-lg border border-amber-400/35 bg-[#05080f] p-4 text-center"
+                              style={{ aspectRatio: `${eff.w} / ${eff.h}`, maxHeight: '160px', width: 'auto', minWidth: '180px' }}
+                            >
+                              <span className="font-mono text-[10px] uppercase text-amber-300">Private Stage View</span>
+                              <span className="mt-1 text-xs font-semibold text-white">
+                                Clock · Timer · {previewScripture?.reference || 'Current Ref'} · Notes
+                              </span>
+                            </div>
+                          ) : (
+                            <div
+                              className="overflow-hidden rounded border border-charcoal-600 bg-black"
+                              style={{
+                                aspectRatio: `${eff.w} / ${eff.h}`,
+                                maxHeight: '170px',
+                                maxWidth: '100%',
+                                width: eff.w >= eff.h ? '100%' : 'auto',
+                                height: eff.h > eff.w ? '170px' : 'auto',
+                              }}
+                            >
+                              <SlideCanvas
+                                scripture={previewScripture}
+                                theme={activeTheme}
+                                isLive={projectionOn}
+                                isBlanked={!screenOn}
+                                isStandby={screenOn && (!projectionOn || !previewScripture)}
+                                outputWidth={eff.w}
+                                outputHeight={eff.h}
+                                autoScale={activeOut.autoScale}
+                                scaleMultiplier={activeOut.scaleMultiplier}
+                                disableAspectVideo
+                                className="h-full w-full"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => copyUrl(stageUrl, 'Stage Display')}
-                      className="inline-flex items-center gap-1 rounded-lg border border-charcoal-600 bg-charcoal-900 px-2.5 py-1 text-[11px] text-slate-300 hover:text-white"
-                    >
-                      <Copy className="h-3 w-3" />
-                      Copy URL
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTab('stage')}
-                      className="rounded-lg border border-amber-400/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-500/25"
-                    >
-                      Manage Notes &amp; Timer
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onOpenStage}
-                      className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-amber-500"
-                    >
-                      <ExternalLink className="h-3 w-3" />
-                      Open Stage
-                    </button>
-                  </div>
+                );
+              })()}
+
+              {/* Quick Stage Display & Browser vs Desktop Note */}
+              <div className="rounded-xl border border-amber-400/30 bg-amber-500/[0.04] p-3.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs text-amber-100">
+                  <Clock className="h-4 w-4 text-amber-300" />
+                  <span>Private Preacher Stage Display (<code className="font-mono text-amber-200">/#/stage</code>) — never leaks onto congregation outputs.</span>
                 </div>
-                <p className="text-[11.5px] text-slate-300">
-                  Preacher &amp; worship leader monitor (<code className="font-mono text-amber-200">/#/stage</code>) with Clock, Countdown/Count-up Timer, Current &amp; Upcoming Scripture, and Private Stage Notes.
-                </p>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setTab('stage')}
+                    className="rounded-lg border border-amber-400/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-100"
+                  >
+                    Notes &amp; Timer
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onOpenStage}
+                    className="rounded-lg bg-amber-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-amber-500"
+                  >
+                    Open Stage
+                  </button>
+                </div>
               </div>
 
               {/* C. External Displays / Extended Monitors */}
               <div className="rounded-xl border border-charcoal-700 bg-charcoal-850 p-4 space-y-2.5">
                 <div className="flex items-center gap-2">
                   <Globe className="h-4 w-4 text-sky-400" />
-                  <span className="text-sm font-semibold text-white">External Monitors &amp; Browser Output</span>
+                  <span className="text-sm font-semibold text-white">External Monitors &amp; Fullscreen Behaviour</span>
                 </div>
                 {displays.length > 0 ? (
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
@@ -307,7 +767,7 @@ export const OutputsModal: React.FC<OutputsModalProps> = ({
                   </div>
                 ) : (
                   <p className="text-[11.5px] text-slate-400 leading-relaxed">
-                    In a standard web browser, click <strong>Open Projector</strong> or <strong>Open Stage</strong>, drag each window to your HDMI projector or stage monitor, and double-click to enter fullscreen. For automatic OS multi-display assignment, launch the native Electron desktop app (<strong>Desktop Kit</strong>).
+                    In a web browser, <strong>Projection ON</strong> opens the projector window on your click gesture; drag it to the HDMI projector and press <strong>F</strong> or double-click for fullscreen (browsers block silent taskbar-hiding fullscreen without native window APIs). Inside the <strong>Electron Windows Desktop app</strong>, <strong>Projection ON</strong> automatically moves each enabled output to its assigned monitor, enters borderless fullscreen, hides the Windows taskbar, and keeps projection <strong>Always on Top</strong>.
                   </p>
                 )}
               </div>

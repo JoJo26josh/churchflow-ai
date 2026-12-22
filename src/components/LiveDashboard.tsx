@@ -106,6 +106,9 @@ import type {
   TranscriptSegment,
   VoiceNavCommand,
   FavoriteScripture,
+  OutputScreenConfig,
+  RemoteDetectionItem,
+  RemoteDetectionStatus,
 } from '../types/app';
 import { SlideCanvas } from './SlideCanvas';
 import { ManualBibleNav } from './ManualBibleNav';
@@ -121,6 +124,7 @@ import { loadFavorites, makeFavoriteId, toggleFavorite } from '../services/favor
 import { recordDiagnostic } from '../services/diagnostics';
 import { correctBibleTranscript } from '../engines/bibleSpeechCorrector';
 import { CloudRemoteHost } from '../engines/cloudRemoteHost';
+import { loadOutputsConfig, saveOutputsConfig, subscribeOutputsConfig } from '../services/outputsStore';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -239,6 +243,15 @@ export const LiveDashboard: React.FC = () => {
   // Outputs, Stage Display (isolated channel) & NDI runtime status
   const [showOutputsModal, setShowOutputsModal] = useState(false);
   const [outputsInitialTab, setOutputsInitialTab] = useState<'outputs' | 'stage'>('outputs');
+  const [outputs, setOutputs] = useState<OutputScreenConfig[]>(() => loadOutputsConfig());
+  const outputsRef = useRef<OutputScreenConfig[]>(outputs);
+  outputsRef.current = outputs;
+  const [detectionStatuses, setDetectionStatuses] = useState<Record<string, RemoteDetectionStatus>>({});
+  const detectionStatusesRef = useRef<Record<string, RemoteDetectionStatus>>(detectionStatuses);
+  detectionStatusesRef.current = detectionStatuses;
+  const queueSyncRef = useRef<QueueItem[]>([]);
+  const activeTopicsRef = useRef<string[]>([]);
+  const favoritesRef = useRef<FavoriteScripture[]>([]);
   const [stageState, setStageState] = useState<StageDisplayState>(() => loadPersistedStageState());
   const stageStateRef = useRef<StageDisplayState>(stageState);
   stageStateRef.current = stageState;
@@ -535,6 +548,9 @@ export const LiveDashboard: React.FC = () => {
           ? (staged || liveStateRef.current.scripture)
           : (liveStateRef.current.scripture || staged);
         await pushLiveScripture(target, { projectionOn: true, screenOn: true, live: true, blanked: false });
+        if (window.churchflowDesktop?.openOutput && cmd.action !== 'screen-on') {
+          await activateProjectionOutputs();
+        }
         setPendingVoiceNav(null);
         recordDiagnostic({
           originalTranscript: diagRaw,
@@ -1196,10 +1212,120 @@ export const LiveDashboard: React.FC = () => {
     fetchNdiStatus();
   }, [fetchNdiStatus]);
 
+  // Keep refs fresh for live remote AI detection sync & subscribe to multi-output changes + display hot-plug
+  queueSyncRef.current = queue;
+  activeTopicsRef.current = activeTopics;
+  favoritesRef.current = favorites;
+
+  useEffect(() => {
+    const unsubOut = subscribeOutputsConfig((list) => setOutputs(list));
+    const unsubDisp = window.churchflowDesktop?.onDisplaysChanged
+      ? window.churchflowDesktop.onDisplaysChanged((list) => setDisplays(list))
+      : () => {};
+    return () => {
+      unsubOut();
+      unsubDisp();
+    };
+  }, []);
+
+  const handleUpdateOutputs = useCallback((next: OutputScreenConfig[]) => {
+    setOutputs(next);
+    saveOutputsConfig(next);
+  }, []);
+
+  const handleOpenOutput = useCallback(
+    async (cfg: OutputScreenConfig) => {
+      const isStage = cfg.mode === 'stage' || cfg.type === 'stage';
+      if (window.churchflowDesktop?.openOutput) {
+        await window.churchflowDesktop.openOutput({
+          outputId: cfg.id,
+          displayId: cfg.displayId,
+          route: isStage ? 'stage' : 'output',
+          fullscreen: cfg.fullscreen,
+          alwaysOnTop: cfg.alwaysOnTop,
+          name: `ChurchFlow AI — ${cfg.name}`,
+        });
+        notify(`Opened ${cfg.name} (${cfg.fullscreen ? 'Fullscreen' : 'Windowed'}).`, 'success');
+        return;
+      }
+      const base = `${window.location.origin}${window.location.pathname}`;
+      const targetUrl = isStage
+        ? `${base}#/stage`
+        : `${base}#/output?outputId=${encodeURIComponent(cfg.id)}`;
+      const win = window.open(
+        targetUrl,
+        `churchflow_out_${cfg.id}`,
+        'popup=yes,width=1280,height=720,menubar=no,toolbar=no,location=no,status=no'
+      );
+      if (!win) notify('Popup blocked by browser. Use Copy URL on the output card.', 'info');
+      else win.focus();
+    },
+    [notify]
+  );
+
+  const handleCloseOutput = useCallback((outputId: string) => {
+    if (window.churchflowDesktop?.closeOutput) {
+      window.churchflowDesktop.closeOutput(outputId).catch(() => {});
+    }
+  }, []);
+
+  // Automatically open/focus all enabled congregation outputs when Projection ON is activated
+  const activateProjectionOutputs = useCallback(async () => {
+    const enabledProj = outputsRef.current.filter(
+      (o) => o.enabled && o.mode !== 'stage' && o.type !== 'stage' && o.type !== 'ndi'
+    );
+    if (window.churchflowDesktop?.openOutput) {
+      for (const cfg of enabledProj) {
+        await window.churchflowDesktop.openOutput({
+          outputId: cfg.id,
+          displayId: cfg.displayId,
+          route: 'output',
+          fullscreen: cfg.fullscreen,
+          alwaysOnTop: cfg.alwaysOnTop,
+          name: `ChurchFlow AI — ${cfg.name}`,
+        });
+      }
+    } else if (enabledProj[0]) {
+      const base = `${window.location.origin}${window.location.pathname}`;
+      const targetUrl = `${base}#/output?outputId=${encodeURIComponent(enabledProj[0].id)}`;
+      const win = window.open(
+        targetUrl,
+        `churchflow_out_${enabledProj[0].id}`,
+        'popup=yes,width=1280,height=720,menubar=no,toolbar=no,location=no,status=no'
+      );
+      if (win) win.focus();
+    }
+  }, []);
+
   // Helper to broadcast fresh host state to all paired phone/iPad remotes (local LAN WS + Cloud P2P WebRTC)
   const buildRemoteSyncSnapshot = useCallback(() => {
     const projOn = liveStateRef.current.projectionOn ?? liveStateRef.current.isLive;
     const scrOn = liveStateRef.current.screenOn ?? !liveStateRef.current.isBlanked;
+    const activeTopic = activeTopicsRef.current[0] || undefined;
+    const aiDetections: RemoteDetectionItem[] = queueSyncRef.current
+      .filter((q) => q.reason !== 'Selected via Manual Bible Navigation')
+      .slice(0, 12)
+      .map((q) => {
+        const isDisp =
+          projOn && liveStateRef.current.scripture?.reference === q.reference && liveStateRef.current.scripture?.translation === q.translation;
+        const explicitStatus = detectionStatusesRef.current[q.id];
+        return {
+          id: q.id,
+          reference: q.reference,
+          book: q.book,
+          chapter: q.chapter,
+          verseStart: q.verseStart,
+          verseEnd: q.verseEnd,
+          translation: q.translation,
+          text: q.text,
+          detectionType: q.detectionType,
+          confidence: q.confidence,
+          reason: q.reason,
+          status: isDisp ? 'displayed' : explicitStatus || 'pending',
+          storyOrTopic: q.detectionType === 'bible_story' ? activeTopic || q.reason.split('—')[0]?.trim() : activeTopic,
+          detectedAt: q.detectedAt,
+        };
+      });
     return {
       translation: prefsRef.current.defaultTranslation,
       selected: staged,
@@ -1210,6 +1336,10 @@ export const LiveDashboard: React.FC = () => {
       searchQuery: remoteSearchQueryRef.current,
       searchResults: remoteSearchResultsRef.current.slice(0, 12),
       stageNotes: stageStateRef.current.notes.slice(0, 12),
+      aiDetections,
+      activeTopic,
+      operatorMode: prefsRef.current.operatorMode,
+      favorites: favoritesRef.current.map((f) => f.id),
       updatedAt: Date.now(),
     };
   }, [staged]);
@@ -1345,11 +1475,105 @@ export const LiveDashboard: React.FC = () => {
 
   useEffect(() => {
     pushRemoteSyncSnapshot();
-  }, [pushRemoteSyncSnapshot, liveState, prefs.defaultTranslation, staged, stageState.notes]);
+  }, [
+    pushRemoteSyncSnapshot,
+    liveState,
+    prefs.defaultTranslation,
+    prefs.operatorMode,
+    staged,
+    stageState.notes,
+    queue,
+    activeTopics,
+    favorites,
+    detectionStatuses,
+  ]);
 
   const executeRemoteCommand = useCallback(
     async (cmd: RemoteCommand) => {
       const code = prefsRef.current.defaultTranslation;
+      if (
+        (cmd.type === 'approve-detection' ||
+          cmd.type === 'reject-detection' ||
+          cmd.type === 'display-detection' ||
+          cmd.type === 'open-detection') &&
+        cmd.detectionId
+      ) {
+        const item = queueSyncRef.current.find((q) => q.id === cmd.detectionId);
+        if (!item) return;
+        if (cmd.type === 'reject-detection') {
+          setDetectionStatuses((prev) => ({ ...prev, [item.id]: 'rejected' }));
+          notify(`Remote rejected ${item.reference}.`, 'info');
+          return;
+        }
+        if (cmd.type === 'approve-detection') {
+          if (prefsRef.current.operatorMode === 'manual') {
+            notify('Manual Mode active — remote approval ignored.', 'info');
+            return;
+          }
+          setDetectionStatuses((prev) => ({ ...prev, [item.id]: 'approved' }));
+          setStaged({
+            reference: item.reference,
+            translation: item.translation,
+            text: item.text,
+            book: item.book,
+            chapter: item.chapter,
+            verseStart: item.verseStart,
+            verseEnd: item.verseEnd,
+          });
+          notify(`Remote approved ${item.reference} (staged).`, 'success');
+          return;
+        }
+        if (cmd.type === 'open-detection') {
+          setStaged({
+            reference: item.reference,
+            translation: item.translation,
+            text: item.text,
+            book: item.book,
+            chapter: item.chapter,
+            verseStart: item.verseStart,
+            verseEnd: item.verseEnd,
+          });
+          await updatePrefs({ navBook: item.book, navChapter: item.chapter, navVerse: item.verseStart });
+          return;
+        }
+        if (cmd.type === 'display-detection') {
+          const scr = {
+            reference: item.reference,
+            translation: item.translation,
+            text: item.text,
+            book: item.book,
+            chapter: item.chapter,
+            verseStart: item.verseStart,
+            verseEnd: item.verseEnd,
+          };
+          setDetectionStatuses((prev) => ({ ...prev, [item.id]: 'displayed' }));
+          setStaged(scr);
+          await pushLiveScripture(scr, {
+            projectionOn: true,
+            screenOn: true,
+          });
+          notify(`Remote displayed ${item.reference}.`, 'success');
+          return;
+        }
+      }
+      if (cmd.type === 'toggle-favorite' && cmd.book && cmd.chapter) {
+        const vs = Number(cmd.verseStart || 1);
+        const ve = Number(cmd.verseEnd || vs);
+        const t = String(cmd.translation || code);
+        const grp = await lookupScriptureGroup(t, cmd.book, cmd.chapter, vs, ve);
+        if (grp) {
+          handleToggleFavorite({
+            reference: grp.reference,
+            book: grp.book,
+            chapter: grp.chapter,
+            verseStart: grp.verseStart,
+            verseEnd: grp.verseEnd,
+            translation: grp.translation,
+            text: grp.text,
+          });
+        }
+        return;
+      }
       if (cmd.type === 'stage-note-add' && cmd.noteText) {
         const added = makeStageNote(cmd.noteText, 'remote', Boolean(cmd.noteHighlighted));
         updateStageState({
@@ -1383,6 +1607,9 @@ export const LiveDashboard: React.FC = () => {
         const target = liveStateRef.current.scripture || staged;
         if (target) {
           await pushLiveScripture(target, { projectionOn: true, screenOn: liveStateRef.current.screenOn ?? true });
+        }
+        if (window.churchflowDesktop?.openOutput) {
+          await activateProjectionOutputs();
         }
         return;
       }
@@ -1512,7 +1739,7 @@ export const LiveDashboard: React.FC = () => {
         }
       }
     },
-    [handleStepVerse, notify, pushLiveScripture, pushRemoteSyncSnapshot, staged, updatePrefs, updateStageState]
+    [activateProjectionOutputs, handleStepVerse, handleToggleFavorite, notify, pushLiveScripture, pushRemoteSyncSnapshot, staged, updatePrefs, updateStageState]
   );
 
   const execRemoteRef = useRef(executeRemoteCommand);
@@ -2744,12 +2971,13 @@ export const LiveDashboard: React.FC = () => {
                     <button
                       type="button"
                       disabled={!liveState.scripture && !staged}
-                      onClick={() =>
+                      onClick={() => {
                         pushLiveScripture(liveState.scripture || staged, {
                           projectionOn: true,
                           screenOn: scrOn,
-                        })
-                      }
+                        });
+                        activateProjectionOutputs();
+                      }}
                       className={`inline-flex items-center justify-center gap-1 rounded-lg border py-1.5 text-[11px] font-semibold disabled:opacity-40 ${
                         projOn
                           ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
@@ -3186,14 +3414,26 @@ export const LiveDashboard: React.FC = () => {
         initialTab={outputsInitialTab}
         onClose={() => setShowOutputsModal(false)}
         displays={displays}
+        outputs={outputs}
+        onUpdateOutputs={handleUpdateOutputs}
+        liveScripture={liveState.scripture}
+        stagedScripture={staged}
+        activeTheme={activeTheme}
         projectionOn={liveState.projectionOn ?? liveState.isLive}
         screenOn={liveState.screenOn ?? !liveState.isBlanked}
         ndiStatus={ndiStatus}
         ndiLoading={ndiLoading}
         stageState={stageState}
         onUpdateStage={updateStageState}
+        onOpenOutput={handleOpenOutput}
+        onCloseOutput={handleCloseOutput}
         onOpenCongregation={(id) => handleOpenProjector(id)}
         onOpenStage={() => {
+          const stageOut = outputs.find((o) => o.mode === 'stage' || o.type === 'stage');
+          if (stageOut && window.churchflowDesktop?.openOutput) {
+            handleOpenOutput(stageOut);
+            return;
+          }
           const res = openStageDisplay();
           if (res.blocked) notify('Popup blocked. Open /#/stage in a new tab.', 'info');
           else notify('Opened private Stage Display window.', 'success');

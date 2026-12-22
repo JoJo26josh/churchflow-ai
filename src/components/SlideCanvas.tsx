@@ -12,6 +12,11 @@ export interface SlideCanvasProps {
   className?: string;
   transitionKey?: string;
   emptyLabel?: string;
+  outputWidth?: number;
+  outputHeight?: number;
+  autoScale?: boolean;
+  scaleMultiplier?: number;
+  disableAspectVideo?: boolean;
 }
 
 function getFontFamilyClass(family: ScriptureTheme['fontFamily']): string {
@@ -26,13 +31,48 @@ function getShadowStyle(shadow: ScriptureTheme['textShadow']): string {
   return '0 3px 22px rgba(0,0,0,0.78), 0 1px 4px rgba(0,0,0,0.9)';
 }
 
-function computeAdaptiveSize(text: string, base: number): number {
-  const len = text.trim().length;
-  if (len > 480) return Math.max(1.75, base * 0.56);
-  if (len > 340) return Math.max(1.95, base * 0.66);
-  if (len > 240) return Math.max(2.15, base * 0.78);
-  if (len > 150) return Math.max(2.45, base * 0.88);
-  return base;
+// Responsive automatic display scaling tuned for ANY aspect ratio (16:9, 4:3, 8:6, 10:7, 21:9, portrait 9:16)
+// and any scripture length so text fills comfortably without ever overflowing or cropping.
+function computeAdaptiveSize(
+  text: string,
+  base: number,
+  options?: { outputWidth?: number; outputHeight?: number; autoScale?: boolean; scaleMultiplier?: number; refLen?: number }
+): { fontCss: string; refScale: number; lineHeightAdj: number } {
+  const mult = Math.max(0.55, Math.min(1.65, options?.scaleMultiplier ?? 1));
+  if (options?.autoScale === false) {
+    const manualCqw = Math.max(1.2, Math.min(9.5, base * mult));
+    return { fontCss: `${manualCqw}cqw`, refScale: mult, lineHeightAdj: 0 };
+  }
+
+  const len = Math.max(1, text.trim().length);
+  const w = Math.max(1, options?.outputWidth ?? 16);
+  const h = Math.max(1, options?.outputHeight ?? 9);
+  const ratio = w / h; // <1 portrait, ~1.33 4:3/8:6, ~1.78 16:9, ~2.33 21:9
+
+  let size = base;
+  if (len > 480) size = Math.max(1.75, base * 0.56);
+  else if (len > 340) size = Math.max(1.95, base * 0.66);
+  else if (len > 240) size = Math.max(2.15, base * 0.78);
+  else if (len > 150) size = Math.max(2.45, base * 0.88);
+  else if (len < 65 && ratio <= 1.9) size = Math.min(base * 1.12, base + 0.45);
+
+  // Adapt cleanly for ultrawide (height-constrained!) vs square/portrait (width-constrained!) displays
+  const portraitBoost = ratio < 0.85 ? 1.38 : ratio < 1.15 ? 1.15 : 1.0;
+  const widthFactor = Math.max(1.15, Math.min(7.8, size * mult * portraitBoost));
+
+  // Height budget in cqh so ultrawide 21:9 & very long verses NEVER clip vertically!
+  const estCharsPerLine = Math.max(18, Math.round(36 * Math.min(2.2, ratio)));
+  const estLines = Math.max(1, Math.ceil(len / estCharsPerLine));
+  const refReserve = (options?.refLen ?? 12) > 22 ? 15 : 12;
+  const maxCqhPerLine = Math.max(2.6, (78 - refReserve) / (estLines * 1.34));
+  const heightCapCqh = Math.min(maxCqhPerLine, ratio > 1.9 ? 7.2 : 9.8) * mult;
+
+  const lineHeightAdj = estLines >= 6 ? -0.14 : estLines >= 4 ? -0.08 : 0;
+  return {
+    fontCss: `min(${widthFactor.toFixed(2)}cqw, ${heightCapCqh.toFixed(2)}cqh)`,
+    refScale: ratio < 0.85 ? mult * 1.15 : ratio > 2.0 ? mult * 0.88 : mult,
+    lineHeightAdj,
+  };
 }
 
 export const SlideCanvas: React.FC<SlideCanvasProps> = ({
@@ -45,7 +85,13 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
   className = '',
   transitionKey,
   emptyLabel = 'No scripture displayed',
+  outputWidth,
+  outputHeight,
+  autoScale = true,
+  scaleMultiplier = 1,
+  disableAspectVideo = false,
 }) => {
+  const aspectCls = disableAspectVideo ? '' : 'aspect-video';
   const renderBackground = (overrideOpacity?: number) => {
     const scrim = overrideOpacity ?? theme.overlayOpacity ?? 0.3;
     if (theme.backgroundType === 'image' && theme.backgroundImage) {
@@ -86,7 +132,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
   if (isBlanked && blankMode === 'black') {
     return (
       <div
-        className={`relative w-full aspect-video overflow-hidden bg-black ${className}`}
+        className={`relative w-full ${aspectCls} overflow-hidden bg-black ${className}`}
         style={{ containerType: 'size' }}
         data-projector-state="blanked-black"
       />
@@ -96,7 +142,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
   if (isBlanked && blankMode === 'background') {
     return (
       <div
-        className={`relative w-full aspect-video overflow-hidden bg-black ${className}`}
+        className={`relative w-full ${aspectCls} overflow-hidden bg-black ${className}`}
         style={{ containerType: 'size' }}
         data-projector-state="blanked-bg"
       >
@@ -108,7 +154,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
   if (isStandby) {
     return (
       <div
-        className={`relative w-full aspect-video overflow-hidden bg-[#050608] flex items-center justify-center ${className}`}
+        className={`relative w-full ${aspectCls} overflow-hidden bg-[#050608] flex items-center justify-center ${className}`}
         style={{ containerType: 'size' }}
         data-projector-state="standby"
       >
@@ -141,7 +187,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
   if (!scripture) {
     return (
       <div
-        className={`relative w-full aspect-video overflow-hidden bg-[#080a0f] flex items-center justify-center ${className}`}
+        className={`relative w-full ${aspectCls} overflow-hidden bg-[#080a0f] flex items-center justify-center ${className}`}
         style={{ containerType: 'size' }}
         data-projector-state="empty"
       >
@@ -153,7 +199,14 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
     );
   }
 
-  const fontSizeCqw = computeAdaptiveSize(scripture.text, theme.fontSize);
+  const sizing = computeAdaptiveSize(scripture.text, theme.fontSize, {
+    outputWidth,
+    outputHeight,
+    autoScale,
+    scaleMultiplier,
+    refLen: scripture.reference.length,
+  });
+  const effectiveLineHeight = Math.max(1.12, theme.lineHeight + sizing.lineHeightAdj);
   const alignClass =
     theme.textAlign === 'left' ? 'text-left items-start' : theme.textAlign === 'right' ? 'text-right items-end' : 'text-center items-center';
   const vClass =
@@ -176,12 +229,13 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
       <div
         className={getFontFamilyClass(theme.fontFamily)}
         style={{
-          fontSize: `${fontSizeCqw}cqw`,
+          fontSize: sizing.fontCss,
           fontWeight: theme.fontWeight,
-          lineHeight: theme.lineHeight,
+          lineHeight: effectiveLineHeight,
           color: theme.textColor,
           textShadow: shadowCss,
           textWrap: 'balance',
+          overflowWrap: 'anywhere',
           maxWidth: theme.layout === 'lower-third' ? '100%' : '94%',
           ...(theme.scriptureBgColor
             ? {
@@ -210,7 +264,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
         <span
           className={`${getFontFamilyClass(theme.referenceFontFamily || 'sans')} uppercase`}
           style={{
-            fontSize: `${theme.referenceFontSize ?? Math.max(1.45, Math.min(2.15, theme.fontSize * 0.52))}cqw`,
+            fontSize: `min(${((theme.referenceFontSize ?? Math.max(1.45, Math.min(2.15, theme.fontSize * 0.52))) * sizing.refScale).toFixed(2)}cqw, ${(4.6 * sizing.refScale).toFixed(2)}cqh)`,
             fontWeight: theme.referenceFontWeight || '600',
             letterSpacing: `${theme.referenceLetterSpacing ?? 0.08}em`,
             color: theme.referenceColor,
@@ -230,7 +284,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
           <span
             className="rounded-[0.4cqw] border border-white/25 bg-black/40 px-[0.8cqw] py-[0.22cqw] font-mono font-medium uppercase tracking-[0.1em]"
             style={{
-              fontSize: '1.15cqw',
+              fontSize: `min(${(1.15 * sizing.refScale).toFixed(2)}cqw, 2.8cqh)`,
               color: theme.referenceColor,
             }}
           >
@@ -243,7 +297,7 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
 
   return (
     <div
-      className={`relative w-full aspect-video overflow-hidden bg-black select-none ${className}`}
+      className={`relative w-full ${aspectCls} overflow-hidden bg-black select-none ${className}`}
       style={{ containerType: 'size' }}
       data-projector-state="active"
     >
