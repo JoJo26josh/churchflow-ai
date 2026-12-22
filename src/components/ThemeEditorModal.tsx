@@ -304,6 +304,34 @@ export const ThemeEditorModal: React.FC<ThemeEditorModalProps> = ({
               </div>
             </div>
 
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[11px] text-slate-300">
+                <span>Scripture Size Presets</span>
+                <span className="font-mono text-indigo-300">{draft.fontSize.toFixed(1)} cqw</span>
+              </div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {([
+                  ['Small', 2.8],
+                  ['Medium', 3.6],
+                  ['Large', 4.3],
+                  ['XL', 5.0],
+                ] as const).map(([lbl, sz]) => (
+                  <button
+                    key={lbl}
+                    type="button"
+                    onClick={() => update({ fontSize: sz })}
+                    className={`rounded border py-1 text-[10.5px] font-medium ${
+                      Math.abs(draft.fontSize - sz) < 0.15
+                        ? 'border-indigo-400 bg-indigo-500/20 text-white'
+                        : 'border-charcoal-600 bg-charcoal-850 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <div className="mb-1 flex justify-between text-[11px] text-slate-400">
@@ -337,25 +365,167 @@ export const ThemeEditorModal: React.FC<ThemeEditorModalProps> = ({
               </div>
             </div>
 
-            {/* Colors */}
-            <div className="grid grid-cols-2 gap-3">
-              <div className="flex items-center gap-2">
+            {/* Colors & Scripture Background */}
+            <div className="grid grid-cols-3 gap-2">
+              <div className="flex items-center gap-1.5">
                 <input
                   type="color"
+                  aria-label="Scripture Color"
                   value={draft.textColor}
                   onChange={(e) => update({ textColor: e.target.value })}
-                  className="h-7 w-9 rounded border border-charcoal-600 bg-charcoal-850"
+                  className="h-7 w-8 rounded border border-charcoal-600 bg-charcoal-850"
                 />
-                <span className="text-[11px] text-slate-300">Scripture Color</span>
+                <span className="text-[10.5px] text-slate-300">Text</span>
               </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="color"
+                  aria-label="Reference Color"
+                  value={draft.referenceColor}
+                  onChange={(e) => update({ referenceColor: e.target.value })}
+                  className="h-7 w-8 rounded border border-charcoal-600 bg-charcoal-850"
+                />
+                <span className="text-[10.5px] text-slate-300">Reference</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="color"
+                  aria-label="Scripture Background Fill"
+                  value={draft.scriptureBgColor || '#000000'}
+                  onChange={(e) => update({ scriptureBgColor: e.target.value })}
+                  className="h-7 w-8 rounded border border-charcoal-600 bg-charcoal-850"
+                />
+                <button
+                  type="button"
+                  onClick={() => update({ scriptureBgColor: undefined })}
+                  className="text-[10px] text-slate-400 hover:text-white"
+                  title="Clear scripture box fill"
+                >
+                  {draft.scriptureBgColor ? 'Clear' : 'Box BG'}
+                </button>
+              </div>
+            </div>
+
+            {/* Reference Font Customisation */}
+            <div className="rounded-lg border border-charcoal-700 bg-charcoal-950/60 p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-indigo-300">
+                  Reference Typography
+                </span>
+                <span className="font-mono text-[10px] text-slate-400">
+                  {(draft.referenceFontSize ?? Math.max(1.45, Math.min(2.15, draft.fontSize * 0.52))).toFixed(2)} cqw
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <select
+                  aria-label="Reference Font Family"
+                  value={draft.referenceFontFamily || 'sans'}
+                  onChange={(e) => update({ referenceFontFamily: e.target.value as ScriptureTheme['fontFamily'] })}
+                  className="rounded-md border border-charcoal-600 bg-charcoal-850 px-1.5 py-1 text-[11px] text-white"
+                >
+                  <option value="sans">Sans</option>
+                  <option value="serif">Serif</option>
+                  <option value="display">Display</option>
+                </select>
+                <select
+                  aria-label="Reference Font Weight"
+                  value={draft.referenceFontWeight || '600'}
+                  onChange={(e) => update({ referenceFontWeight: e.target.value as ScriptureTheme['fontWeight'] })}
+                  className="rounded-md border border-charcoal-600 bg-charcoal-850 px-1.5 py-1 text-[11px] text-white"
+                >
+                  <option value="400">Regular</option>
+                  <option value="500">Medium</option>
+                  <option value="600">Semibold</option>
+                  <option value="700">Bold</option>
+                </select>
+                <select
+                  aria-label="Reference Alignment"
+                  value={draft.referenceAlign || draft.textAlign}
+                  onChange={(e) => update({ referenceAlign: e.target.value as ScriptureTheme['textAlign'] })}
+                  className="rounded-md border border-charcoal-600 bg-charcoal-850 px-1.5 py-1 text-[11px] text-white"
+                >
+                  <option value="left">Left</option>
+                  <option value="center">Center</option>
+                  <option value="right">Right</option>
+                </select>
+              </div>
+
+              <div className="grid grid-cols-4 gap-1">
+                {([
+                  ['Small', 1.4],
+                  ['Med', 1.8],
+                  ['Large', 2.3],
+                  ['XL', 2.9],
+                ] as const).map(([lbl, sz]) => (
+                  <button
+                    key={lbl}
+                    type="button"
+                    onClick={() => update({ referenceFontSize: sz })}
+                    className={`rounded border py-0.5 text-[10px] ${
+                      Math.abs((draft.referenceFontSize ?? 1.8) - sz) < 0.15
+                        ? 'border-indigo-400 bg-indigo-500/20 text-white'
+                        : 'border-charcoal-700 bg-charcoal-900 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <div className="mb-0.5 flex justify-between text-[10px] text-slate-400">
+                    <span>Ref Size</span>
+                    <span className="font-mono">{(draft.referenceFontSize ?? 1.8).toFixed(1)}</span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label="Reference Font Size"
+                    min={1.1}
+                    max={3.6}
+                    step={0.1}
+                    value={draft.referenceFontSize ?? Math.max(1.45, Math.min(2.15, draft.fontSize * 0.52))}
+                    onChange={(e) => update({ referenceFontSize: Number(e.target.value) })}
+                    className="cf-slider w-full"
+                  />
+                </div>
+                <div>
+                  <div className="mb-0.5 flex justify-between text-[10px] text-slate-400">
+                    <span>Spacing</span>
+                    <span className="font-mono">{(draft.referenceLetterSpacing ?? 0.08).toFixed(2)}em</span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label="Reference Letter Spacing"
+                    min={0}
+                    max={0.35}
+                    step={0.01}
+                    value={draft.referenceLetterSpacing ?? 0.08}
+                    onChange={(e) => update({ referenceLetterSpacing: Number(e.target.value) })}
+                    className="cf-slider w-full"
+                  />
+                </div>
+              </div>
+
               <div className="flex items-center gap-2">
                 <input
                   type="color"
-                  value={draft.referenceColor}
-                  onChange={(e) => update({ referenceColor: e.target.value })}
-                  className="h-7 w-9 rounded border border-charcoal-600 bg-charcoal-850"
+                  aria-label="Reference Background Color"
+                  value={draft.referenceBgColor || '#000000'}
+                  onChange={(e) => update({ referenceBgColor: e.target.value })}
+                  className="h-6 w-8 rounded border border-charcoal-600 bg-charcoal-850"
                 />
-                <span className="text-[11px] text-slate-300">Reference Color</span>
+                <span className="text-[10.5px] text-slate-300">Reference Background</span>
+                {draft.referenceBgColor && (
+                  <button
+                    type="button"
+                    onClick={() => update({ referenceBgColor: undefined })}
+                    className="ml-auto text-[10px] text-slate-400 hover:text-white"
+                  >
+                    Clear
+                  </button>
+                )}
               </div>
             </div>
 

@@ -12,6 +12,7 @@ import {
   Save,
 } from 'lucide-react';
 import type { AiProviderStatus, AppPreferences, BibleTranslation, DesktopDisplayInfo } from '../types/app';
+import { DiagnosticsPanel, type SystemDiagnosticSnapshot } from './DiagnosticsPanel';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -31,6 +32,7 @@ interface SettingsModalProps {
   installPrompt: BeforeInstallPromptEvent | null;
   onTriggerPwaInstall: () => Promise<void>;
   desktopZipAvailable: boolean;
+  diagnosticsSnapshot: SystemDiagnosticSnapshot;
   notify: (msg: string, kind?: 'success' | 'error' | 'info') => void;
 }
 
@@ -47,6 +49,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   installPrompt,
   onTriggerPwaInstall,
   desktopZipAvailable,
+  diagnosticsSnapshot,
   notify,
 }) => {
   const [deepgramKey, setDeepgramKey] = useState('');
@@ -350,9 +353,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </div>
 
-            <p className="text-[11px] leading-relaxed text-slate-400">
-              ChurchFlow AI works 100% offline using Browser Web Speech + the local Bible semantic index. For ultra-low-latency preaching transcription and deeper LLM paraphrase detection, add your own API keys below (stored server-side / encrypted via Electron safeStorage — never exposed to public browsers).
-            </p>
+              <p className="text-[11px] leading-relaxed text-slate-400">
+                The KJV/ASV/WEB Bible database, manual navigation, ChurchFlow AI Assistant, and local semantic index work 100% offline. Browser Web Speech API may use online speech services depending on your browser. For ultra-low-latency streaming or deeper LLM paraphrase detection, add your own API keys below (stored server-side / encrypted via Electron safeStorage — never exposed to public browsers).
+              </p>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
@@ -414,6 +417,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
             </div>
           </form>
+
+          <DiagnosticsPanel snapshot={diagnosticsSnapshot} />
 
           <div className="flex items-center justify-between border-t border-charcoal-750/70 pt-3 text-[11px] text-slate-500">
             <span>ChurchFlow AI v2.0</span>

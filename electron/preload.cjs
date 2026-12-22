@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld('churchflowDesktop', {
   getDisplays: () => ipcRenderer.invoke('churchflow:get-displays'),
   openProjector: (displayId) => ipcRenderer.invoke('churchflow:open-projector', displayId),
   closeProjector: () => ipcRenderer.invoke('churchflow:close-projector'),
+  openStage: (displayId) => ipcRenderer.invoke('churchflow:open-stage', displayId),
+  closeStage: () => ipcRenderer.invoke('churchflow:close-stage'),
   sendLiveState: (state) => ipcRenderer.send('churchflow:send-live-state', state),
   onLiveState: (cb) => {
     const listener = (_ev, state) => cb(state);

@@ -1,5 +1,6 @@
 import { BIBLE_BOOKS, getBookMeta } from '../lib/bibleData';
 import type { TranscriptHighlight } from '../types/app';
+import { correctBibleTranscript } from './bibleSpeechCorrector';
 
 // Deterministic spoken Bible Reference Detection Engine.
 // Handles formal and informal spoken English patterns, converting number words
@@ -103,7 +104,8 @@ function resolveBookCanonical(matched: string): string | null {
   return null;
 }
 
-export function detectSpokenReferences(transcript: string): DetectedReference[] {
+export function detectSpokenReferences(rawTranscript: string): DetectedReference[] {
+  const transcript = correctBibleTranscript(rawTranscript).corrected;
   const results: DetectedReference[] = [];
   const usedRanges: Array<[number, number]> = [];
 

@@ -183,6 +183,13 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
           textShadow: shadowCss,
           textWrap: 'balance',
           maxWidth: theme.layout === 'lower-third' ? '100%' : '94%',
+          ...(theme.scriptureBgColor
+            ? {
+                backgroundColor: theme.scriptureBgColor,
+                padding: '1.2cqh 2cqw',
+                borderRadius: '0.8cqw',
+              }
+            : {}),
         }}
       >
         {scripture.text}
@@ -190,15 +197,31 @@ export const SlideCanvas: React.FC<SlideCanvasProps> = ({
 
       <div
         className={`mt-[3.2cqh] flex flex-wrap items-center gap-[1.1cqw] ${
-          theme.textAlign === 'center' ? 'justify-center' : theme.textAlign === 'right' ? 'justify-end' : 'justify-start'
+          (theme.referenceAlign || theme.textAlign) === 'center'
+            ? 'justify-center'
+            : (theme.referenceAlign || theme.textAlign) === 'right'
+              ? 'justify-end'
+              : 'justify-start'
         }`}
+        style={{
+          width: '100%',
+        }}
       >
         <span
-          className="font-sans font-semibold uppercase tracking-[0.08em]"
+          className={`${getFontFamilyClass(theme.referenceFontFamily || 'sans')} uppercase`}
           style={{
-            fontSize: `${Math.max(1.45, Math.min(2.15, theme.fontSize * 0.52))}cqw`,
+            fontSize: `${theme.referenceFontSize ?? Math.max(1.45, Math.min(2.15, theme.fontSize * 0.52))}cqw`,
+            fontWeight: theme.referenceFontWeight || '600',
+            letterSpacing: `${theme.referenceLetterSpacing ?? 0.08}em`,
             color: theme.referenceColor,
             textShadow: shadowCss,
+            ...(theme.referenceBgColor
+              ? {
+                  backgroundColor: theme.referenceBgColor,
+                  padding: '0.35cqh 1.1cqw',
+                  borderRadius: '0.5cqw',
+                }
+              : {}),
           }}
         >
           {scripture.reference}

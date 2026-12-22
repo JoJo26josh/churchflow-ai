@@ -33,6 +33,7 @@ import {
   Activity,
   Smartphone,
   Tv,
+  Star,
   Clock,
 } from 'lucide-react';
 import {
@@ -104,9 +105,11 @@ import type {
   StageDisplayState,
   TranscriptSegment,
   VoiceNavCommand,
+  FavoriteScripture,
 } from '../types/app';
 import { SlideCanvas } from './SlideCanvas';
 import { ManualBibleNav } from './ManualBibleNav';
+import { BibleAssistantChat } from './BibleAssistantChat';
 import { ThemeEditorModal } from './ThemeEditorModal';
 import { TranslationsModal } from './TranslationsModal';
 import { SettingsModal } from './SettingsModal';
@@ -114,6 +117,9 @@ import { RemoteHostModal } from './RemoteHostModal';
 import { OutputsModal } from './OutputsModal';
 import { Logo } from './Logo';
 import { useToast } from '../context/ToastContext';
+import { loadFavorites, makeFavoriteId, toggleFavorite } from '../services/favoritesStore';
+import { recordDiagnostic } from '../services/diagnostics';
+import { correctBibleTranscript } from '../engines/bibleSpeechCorrector';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -186,6 +192,8 @@ export const LiveDashboard: React.FC = () => {
 
   // Transcript & Queue
   const [segments, setSegments] = useState<TranscriptSegment[]>([]);
+  const [favorites, setFavorites] = useState<FavoriteScripture[]>(() => loadFavorites());
+  const [favSearch, setFavSearch] = useState('');
   const [partialText, setPartialText] = useState('');
   const [manualUtterance, setManualUtterance] = useState('');
   const [queue, setQueue] = useState<QueueItem[]>([]);
@@ -506,8 +514,10 @@ export const LiveDashboard: React.FC = () => {
 
   // Separate Voice-Controlled Bible Navigation Executor (validates against real local Bible DB)
   const executeVoiceNavCommand = useCallback(
-    async (cmd: VoiceNavCommand) => {
+    async (cmd: VoiceNavCommand, rawOriginalText?: string) => {
       const code = prefsRef.current.defaultTranslation;
+      const diagRaw = rawOriginalText || cmd.spokenText;
+      const diagCorr = correctBibleTranscript(diagRaw).corrected;
       await ensureTranslationReady(code).catch(() => {});
       const cur = liveStateRef.current.scripture || staged || {
         translation: code,
@@ -518,6 +528,36 @@ export const LiveDashboard: React.FC = () => {
       };
 
       let grp: ScriptureGroup | null = null;
+      if (cmd.action === 'projection-on' || cmd.action === 'screen-on' || cmd.action === 'display-current') {
+        const target = cmd.action === 'display-current'
+          ? (staged || liveStateRef.current.scripture)
+          : (liveStateRef.current.scripture || staged);
+        await pushLiveScripture(target, { projectionOn: true, screenOn: true, live: true, blanked: false });
+        setPendingVoiceNav(null);
+        recordDiagnostic({
+          originalTranscript: diagRaw,
+          correctedTranscript: diagCorr,
+          detectedCommand: cmd.action,
+          detectedReference: target?.reference,
+          confidence: cmd.confidence,
+          outcome: 'executed',
+        });
+        notify(`Voice command: ${cmd.reason}`, 'success');
+        return;
+      }
+      if (cmd.action === 'projection-off' || cmd.action === 'screen-off') {
+        await pushLiveScripture(liveStateRef.current.scripture, { projectionOn: cmd.action === 'projection-off' ? false : liveStateRef.current.projectionOn, screenOn: false, blanked: true });
+        setPendingVoiceNav(null);
+        recordDiagnostic({
+          originalTranscript: diagRaw,
+          correctedTranscript: diagCorr,
+          detectedCommand: cmd.action,
+          confidence: cmd.confidence,
+          outcome: 'executed',
+        });
+        notify(`Voice command: ${cmd.reason}`, 'info');
+        return;
+      }
       if (cmd.action === 'goto-reference' && cmd.reference) {
         grp = await lookupScriptureGroup(
           code,
@@ -593,9 +633,39 @@ export const LiveDashboard: React.FC = () => {
       await pushLiveScripture(scr);
       setPendingVoiceNav(null);
       setStatus('detected');
+      recordDiagnostic({
+        originalTranscript: diagRaw,
+        correctedTranscript: diagCorr,
+        detectedCommand: cmd.action,
+        detectedReference: grp.reference,
+        confidence: cmd.confidence,
+        outcome: 'executed',
+      });
       notify(`Voice nav: ${grp.reference}`, 'success');
     },
     [notify, pushLiveScripture, staged, updatePrefs]
+  );
+
+  const handleToggleFavorite = useCallback(
+    (entry: {
+      reference: string;
+      book: string;
+      chapter: number;
+      verseStart: number;
+      verseEnd: number;
+      translation: string;
+      text: string;
+    }) => {
+      setFavorites((prev) => {
+        const res = toggleFavorite(prev, entry);
+        notify(
+          res.added ? `Saved ${entry.reference} (${entry.translation}) to Favourites.` : `Removed ${entry.reference} from Favourites.`,
+          res.added ? 'success' : 'info'
+        );
+        return res.items;
+      });
+    },
+    [notify]
   );
 
   // Process a finalized spoken sentence through (1) Voice Navigation pipeline, then (2) Reference + Semantic Detection
@@ -611,6 +681,8 @@ export const LiveDashboard: React.FC = () => {
 
       const segId = `seg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const timestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      const speechCorr = correctBibleTranscript(text);
+      const displayText = speechCorr.corrected;
 
       // Pipeline 1: Dedicated Voice-Controlled Bible Navigation (runs independently of semantic AI)
       const voiceCmd = detectVoiceNavCommand(text);
@@ -619,28 +691,45 @@ export const LiveDashboard: React.FC = () => {
           ...prev.slice(-24),
           {
             id: segId,
-            text,
+            text: displayText,
+            rawText: speechCorr.changes.length > 0 ? text : undefined,
+            corrections: speechCorr.changes.length > 0 ? speechCorr.changes : undefined,
             isFinal: true,
             timestamp,
-            highlights: [{ start: 0, end: text.length, label: voiceCmd.reason, detectionType: 'exact_reference' }],
+            highlights: [{ start: 0, end: displayText.length, label: voiceCmd.reason, detectionType: 'exact_reference' }],
           },
         ]);
-        contextRef.current = [...contextRef.current.slice(-7), text];
+        contextRef.current = [...contextRef.current.slice(-7), displayText];
         // Manual Mode: never execute or force voice navigation over operator control
         if (prefsRef.current.operatorMode === 'manual') {
+          recordDiagnostic({
+            originalTranscript: text,
+            correctedTranscript: displayText,
+            detectedCommand: voiceCmd.action,
+            confidence: voiceCmd.confidence,
+            outcome: 'rejected',
+            error: 'Manual Mode active',
+          });
           setStatus(isListening ? 'listening' : 'idle');
           return;
         }
         // Ambiguous commands ALWAYS ask operator confirmation — even in Automatic Mode!
         if (prefsRef.current.operatorMode === 'automatic' && !voiceCmd.ambiguous) {
-          await executeVoiceNavCommand(voiceCmd);
+          await executeVoiceNavCommand(voiceCmd, text);
         } else {
           setPendingVoiceNav(voiceCmd);
+          recordDiagnostic({
+            originalTranscript: text,
+            correctedTranscript: displayText,
+            detectedCommand: voiceCmd.action,
+            confidence: voiceCmd.confidence,
+            outcome: 'suggested',
+          });
           setStatus('waiting');
           notify(
             voiceCmd.ambiguous
-              ? `Please confirm voice command: "${text}"`
-              : `Voice command ready for approval: "${text}"`,
+              ? `Please confirm voice command: "${displayText}"`
+              : `Voice command ready for approval: "${displayText}"`,
             'info'
           );
         }
@@ -658,11 +747,27 @@ export const LiveDashboard: React.FC = () => {
 
       if (result.activeTopics.length > 0) setActiveTopics(result.activeTopics);
 
-      contextRef.current = [...contextRef.current.slice(-7), text];
+      contextRef.current = [...contextRef.current.slice(-7), displayText];
       setSegments((prev) => [
         ...prev.slice(-24),
-        { id: segId, text, isFinal: true, timestamp, highlights: result.highlights },
+        {
+          id: segId,
+          text: displayText,
+          rawText: result.corrections.length > 0 ? text : undefined,
+          corrections: result.corrections.length > 0 ? result.corrections : undefined,
+          isFinal: true,
+          timestamp,
+          highlights: result.highlights,
+        },
       ]);
+
+      recordDiagnostic({
+        originalTranscript: text,
+        correctedTranscript: displayText,
+        detectedReference: result.items[0]?.reference,
+        confidence: result.items[0]?.confidence,
+        outcome: result.items.length > 0 ? 'suggested' : 'info',
+      });
 
       if (result.items.length === 0) {
         setStatus(isListening ? 'listening' : 'idle');
@@ -2000,13 +2105,35 @@ export const LiveDashboard: React.FC = () => {
               {searchResults.length === 0 ? (
                 <p className="p-4 text-center text-xs text-slate-500">No matching verses in {prefs.defaultTranslation}.</p>
               ) : (
-                searchResults.map((v) => (
+                searchResults.map((v) => {
+                  const refStr = `${v.book} ${v.chapter}:${v.verse}`;
+                  const isFav = favorites.some((f) => f.id === makeFavoriteId(prefs.defaultTranslation, refStr));
+                  return (
                   <div key={v.id} className="p-2.5 hover:bg-charcoal-800/70 transition-colors space-y-1">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-semibold text-indigo-300">
-                        {v.book} {v.chapter}:{v.verse}
+                        {refStr}
                       </span>
                       <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleToggleFavorite({
+                              reference: refStr,
+                              book: v.book,
+                              chapter: v.chapter,
+                              verseStart: v.verse,
+                              verseEnd: v.verse,
+                              translation: prefs.defaultTranslation,
+                              text: v.text,
+                            })
+                          }
+                          aria-label={isFav ? `Remove ${refStr} from favourites` : `Add ${refStr} to favourites`}
+                          title={isFav ? 'Remove from Favourites' : 'Save to Favourites'}
+                          className={`rounded p-0.5 ${isFav ? 'text-amber-300' : 'text-slate-500 hover:text-amber-300'}`}
+                        >
+                          <Star className={`h-3 w-3 ${isFav ? 'fill-amber-300' : ''}`} />
+                        </button>
                         <button
                           type="button"
                           onClick={() => handleAddVerseToQueue(v, false)}
@@ -2027,10 +2154,34 @@ export const LiveDashboard: React.FC = () => {
                     </div>
                     <p className="line-clamp-2 font-serif text-[11.5px] leading-snug text-slate-300">{v.text}</p>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
           </section>
+
+          {/* ChurchFlow AI Assistant (below Search for Scripture, real local Bible DB + command engine) */}
+          <BibleAssistantChat
+            translation={prefs.defaultTranslation}
+            favorites={favorites}
+            onOpenGroup={(grp) => {
+              triggerManualActivity();
+              updatePrefs({ navBook: grp.book, navChapter: grp.chapter, navVerse: grp.verseStart });
+              setStaged({
+                reference: grp.reference,
+                translation: grp.translation,
+                text: grp.text,
+                book: grp.book,
+                chapter: grp.chapter,
+                verseStart: grp.verseStart,
+                verseEnd: grp.verseEnd,
+              });
+            }}
+            onDisplayGroup={(grp) => handleQueueScriptureGroup(grp, true)}
+            onToggleFavorite={handleToggleFavorite}
+            onExecuteNav={executeVoiceNavCommand}
+            onNotify={notify}
+          />
         </aside>
 
         {/* ==================== CENTRE PANEL: LIVE TRANSCRIPT & AI SCRIPTURE QUEUE ==================== */}
@@ -2073,7 +2224,17 @@ export const LiveDashboard: React.FC = () => {
                     <span className="shrink-0 pt-0.5 font-mono text-[10px] text-slate-500 tabular-nums">
                       {seg.timestamp}
                     </span>
-                    <p className="text-slate-200">{renderHighlightedTranscript(seg)}</p>
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <p className="text-slate-200">{renderHighlightedTranscript(seg)}</p>
+                      {seg.rawText && seg.rawText !== seg.text && (
+                        <p className="text-[10px] text-slate-500" title={(seg.corrections || []).map((c) => `${c.from} → ${c.to}`).join(', ')}>
+                          <span className="mr-1 rounded border border-amber-400/35 bg-amber-400/10 px-1 py-0.2 font-mono text-[9px] text-amber-300">
+                            AI CORRECTED
+                          </span>
+                          Raw: {seg.rawText}
+                        </p>
+                      )}
+                    </div>
                   </div>
                 ))
               )}
@@ -2369,6 +2530,8 @@ export const LiveDashboard: React.FC = () => {
             selectedChapter={prefs.navChapter || 13}
             selectedVerse={prefs.navVerse || 1}
             dbStatus={dbStatus}
+            favorites={favorites}
+            onToggleFavorite={handleToggleFavorite}
             onRetryDb={async () => {
               const st = await loadFullKjvBible(true);
               await reloadDbMeta();
@@ -2627,6 +2790,106 @@ export const LiveDashboard: React.FC = () => {
                 </div>
               </div>
             )}
+
+            {/* Dedicated Favourites Section (right panel below Reference Detection — separate from History) */}
+            <section
+              aria-label="Favourites"
+              className="rounded-lg border border-charcoal-700 bg-charcoal-950/70 p-2.5 space-y-2"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 font-mono text-[9.5px] font-semibold uppercase tracking-wider text-amber-300">
+                  <Star className="h-3 w-3 fill-amber-300 text-amber-300" />
+                  Favourites ({favorites.length})
+                </span>
+                {favorites.length > 0 && (
+                  <input
+                    type="text"
+                    aria-label="Filter favourites"
+                    value={favSearch}
+                    onChange={(e) => setFavSearch(e.target.value)}
+                    placeholder="Search favourites…"
+                    className="w-32 rounded border border-charcoal-700 bg-charcoal-900 px-1.5 py-0.5 text-[10px] text-white placeholder:text-slate-500 focus:border-amber-400 focus:outline-none"
+                  />
+                )}
+              </div>
+              {favorites.length === 0 ? (
+                <p className="text-[10.5px] text-slate-500">
+                  Click the star icon beside any verse or search result to pin favourites here.
+                </p>
+              ) : (
+                <div className="max-h-36 overflow-y-auto space-y-1">
+                  {favorites
+                    .filter((f) => {
+                      const q = favSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        f.reference.toLowerCase().includes(q) ||
+                        f.translation.toLowerCase().includes(q) ||
+                        f.text.toLowerCase().includes(q)
+                      );
+                    })
+                    .map((fav) => (
+                      <div
+                        key={fav.id}
+                        className="flex items-start justify-between gap-1.5 rounded border border-charcoal-800 bg-charcoal-900 px-2 py-1.5"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerManualActivity();
+                            updatePrefs({ navBook: fav.book, navChapter: fav.chapter, navVerse: fav.verseStart });
+                            setStaged({
+                              reference: fav.reference,
+                              translation: fav.translation,
+                              text: fav.text,
+                              book: fav.book,
+                              chapter: fav.chapter,
+                              verseStart: fav.verseStart,
+                              verseEnd: fav.verseEnd,
+                            });
+                          }}
+                          className="min-w-0 flex-1 text-left"
+                        >
+                          <div className="flex items-center gap-1.5 text-[10.5px] font-semibold text-amber-200">
+                            <span>{fav.reference}</span>
+                            <span className="font-mono text-[9px] text-indigo-300">{fav.translation}</span>
+                          </div>
+                          <p className="line-clamp-1 font-serif text-[10px] text-slate-400">{fav.text}</p>
+                        </button>
+                        <div className="flex shrink-0 items-center gap-1 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              pushLiveScripture({
+                                reference: fav.reference,
+                                translation: fav.translation,
+                                text: fav.text,
+                                book: fav.book,
+                                chapter: fav.chapter,
+                                verseStart: fav.verseStart,
+                                verseEnd: fav.verseEnd,
+                              })
+                            }
+                            className="rounded bg-indigo-600 px-1.5 py-0.5 text-[9.5px] font-semibold text-white hover:bg-indigo-500"
+                            title="Display on projector"
+                          >
+                            Display
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleFavorite(fav)}
+                            aria-label={`Remove ${fav.reference} from favourites`}
+                            className="p-0.5 text-amber-300 hover:text-slate-400"
+                            title="Remove from Favourites"
+                          >
+                            <Star className="h-3 w-3 fill-amber-300" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              )}
+            </section>
           </section>
 
           {/* STAGED PREVIEW */}
@@ -2900,6 +3163,26 @@ export const LiveDashboard: React.FC = () => {
           setInstallPrompt(null);
         }}
         desktopZipAvailable={desktopZipAvailable}
+        diagnosticsSnapshot={{
+          audioInput: devices.find((d) => d.deviceId === prefs.selectedDeviceId)?.label || 'Default Microphone',
+          audioActive: isListening,
+          speechEngine:
+            prefs.speechProvider === 'deepgram-ws' && aiStatus?.hasDeepgramKey
+              ? 'Deepgram Streaming (Online)'
+              : 'Web Speech API (Browser; online service on most browsers)',
+          aiStatusText: aiStatus?.hasOpenAiKey
+            ? `OpenAI Connected (${aiStatus.openAiModel || 'gpt-4o-mini'})`
+            : 'Local Offline Bible Engine Active (no key required)',
+          bibleDbText: `${dbStatus.readiness.toUpperCase()} · ${dbStatus.verseCount.toLocaleString()} verses (${prefs.defaultTranslation})`,
+          projectorStatusText: liveState.isLive
+            ? liveState.isBlanked
+              ? 'Blanked / Screen Off'
+              : `LIVE — ${liveState.scripture?.reference || 'Ready'}`
+            : 'Projection Off / Standby',
+          remoteHostText: remoteInfo?.enabled
+            ? `Active · ${remoteInfo.connectedClients || 0} device(s)`
+            : 'Stopped / Disabled',
+        }}
         notify={notify}
       />
     </div>

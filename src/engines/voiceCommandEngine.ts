@@ -1,5 +1,6 @@
 import type { VoiceNavCommand } from '../types/app';
 import { detectSpokenReferences } from './referenceDetector';
+import { correctBibleTranscript } from './bibleSpeechCorrector';
 import { parseBibleReference, validateAndCanonicalizeBook } from '../lib/bibleData';
 
 // Dedicated Natural-Language Voice Navigation Engine.
@@ -23,6 +24,38 @@ const TRAIL_FILLERS =
   /[,.\s]+(?:please|thank\s+you|thanks|now|right\s+now|for\s+me|for\s+us|brother|sister|media|team)?[.!?,]*$/i;
 
 const STRICT_COMMAND_PATTERNS: CommandPattern[] = [
+  // Projection & Screen commands
+  {
+    action: 'projection-on',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|would\s+you\s+|let'?s\s+)?(?:turn\s+on\s+(?:the\s+)?projection|projection\s+on|put\s+projection\s+on|enable\s+projection|start\s+projection)$/i,
+    confidence: 97,
+    reason: 'Voice projection command: Projection ON',
+  },
+  {
+    action: 'projection-off',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|would\s+you\s+|let'?s\s+)?(?:turn\s+off\s+(?:the\s+)?projection|projection\s+off|hide\s+(?:the\s+)?scripture|clear\s+(?:the\s+)?projection|disable\s+projection|stop\s+projection)$/i,
+    confidence: 97,
+    reason: 'Voice projection command: Projection OFF',
+  },
+  {
+    action: 'display-current',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|would\s+you\s+|let'?s\s+)?(?:display\s+(?:the\s+)?scripture|show\s+(?:the\s+)?scripture|put\s+(?:the\s+)?scripture\s+(?:up|on\s+screen))$/i,
+    confidence: 96,
+    reason: 'Voice projection command: Display scripture',
+  },
+  {
+    action: 'screen-on',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|would\s+you\s+|let'?s\s+)?(?:turn\s+on\s+(?:the\s+)?screen|show\s+(?:the\s+)?screen|screen\s+on|unblank\s+(?:the\s+)?screen|restore\s+(?:the\s+)?screen)$/i,
+    confidence: 97,
+    reason: 'Voice projection command: Screen ON',
+  },
+  {
+    action: 'screen-off',
+    regex: /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|would\s+you\s+|let'?s\s+)?(?:turn\s+off\s+(?:the\s+)?screen|screen\s+off|blank\s+(?:the\s+)?screen|black\s+(?:the\s+)?screen|hide\s+(?:the\s+)?screen)$/i,
+    confidence: 97,
+    reason: 'Voice projection command: Screen OFF',
+  },
+
   // Slide navigation (must run before generic next/prev)
   {
     action: 'next-slide',
@@ -146,7 +179,8 @@ function normalizeCommandText(raw: string): string {
 }
 
 export function detectVoiceNavCommand(rawUtterance: string): VoiceNavCommand | null {
-  const clean = rawUtterance.trim();
+  const corrected = correctBibleTranscript(rawUtterance).corrected;
+  const clean = corrected.trim();
   if (!clean || clean.length < 3 || clean.length > 220) return null;
 
   // Hard guardrail against ordinary preaching / narrative speech

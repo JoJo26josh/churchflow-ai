@@ -77,6 +77,8 @@ export interface TranscriptHighlight {
 export interface TranscriptSegment {
   id: string;
   text: string;
+  rawText?: string;
+  corrections?: Array<{ from: string; to: string; reason: string }>;
   isFinal: boolean;
   timestamp: string;
   highlights: TranscriptHighlight[];
@@ -96,7 +98,14 @@ export interface ScriptureTheme {
   fontSize: number; // container width percentage multiplier (2.2 - 5.6)
   fontWeight: '400' | '500' | '600' | '700';
   textColor: string;
+  scriptureBgColor?: string;
   referenceColor: string;
+  referenceFontFamily?: 'serif' | 'sans' | 'display';
+  referenceFontSize?: number; // container width percentage multiplier (1.1 - 3.6)
+  referenceFontWeight?: '400' | '500' | '600' | '700';
+  referenceBgColor?: string;
+  referenceAlign?: 'left' | 'center' | 'right';
+  referenceLetterSpacing?: number; // em (0 - 0.35)
   textAlign: 'left' | 'center' | 'right';
   verticalAlign: 'top' | 'center' | 'bottom';
   lineHeight: number; // 1.15 - 1.85
@@ -105,6 +114,18 @@ export interface ScriptureTheme {
   transition: 'fade' | 'instant';
   layout: 'centered' | 'lower-third' | 'card';
   showTranslation: boolean;
+}
+
+export interface FavoriteScripture {
+  id: string;
+  reference: string;
+  book: string;
+  chapter: number;
+  verseStart: number;
+  verseEnd: number;
+  translation: string;
+  text: string;
+  savedAt: string;
 }
 
 export interface LiveOutputState {
@@ -146,6 +167,11 @@ export type VoiceNavAction =
   | 'next-slide'
   | 'prev-slide'
   | 'prev-passage'
+  | 'projection-on'
+  | 'projection-off'
+  | 'screen-on'
+  | 'screen-off'
+  | 'display-current'
   | 'goto-reference';
 
 export interface VoiceNavCommand {

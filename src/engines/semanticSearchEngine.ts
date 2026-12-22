@@ -3,6 +3,7 @@ import { getVersesForTranslation, lookupScriptureGroup } from '../services/bible
 import { parseBibleReference } from '../lib/bibleData';
 import type { BibleVerse, DetectionType, QueueItem, TranscriptHighlight } from '../types/app';
 import { detectSpokenReferences, buildHighlights } from './referenceDetector';
+import { correctBibleTranscript, type SpeechCorrection } from './bibleSpeechCorrector';
 
 // Dual-tier Context-Aware Semantic Bible Detection Engine:
 // 1) Local offline zero-latency pipeline:
@@ -104,6 +105,8 @@ export interface AnalysisResult {
   highlights: TranscriptHighlight[];
   usedExternalAi: boolean;
   activeTopics: string[];
+  correctedSentence: string;
+  corrections: SpeechCorrection[];
 }
 
 export async function analyzeTranscriptUtterance(params: {
@@ -113,10 +116,12 @@ export async function analyzeTranscriptUtterance(params: {
   enableExternalAi?: boolean;
 }): Promise<AnalysisResult> {
   const { sentence, recentContext, translationCode, enableExternalAi } = params;
-  const cleanSentence = sentence.trim();
-  if (!cleanSentence || cleanSentence.length < 4) {
-    return { items: [], highlights: [], usedExternalAi: false, activeTopics: [] };
+  const rawClean = sentence.trim();
+  if (!rawClean || rawClean.length < 4) {
+    return { items: [], highlights: [], usedExternalAi: false, activeTopics: [], correctedSentence: rawClean, corrections: [] };
   }
+  const corr = correctBibleTranscript(rawClean);
+  const cleanSentence = corr.corrected;
 
   const found: QueueItem[] = [];
   const seenKeys = new Set<string>();
@@ -362,5 +367,12 @@ export async function analyzeTranscriptUtterance(params: {
   };
   found.sort((a, b) => rank[a.detectionType] - rank[b.detectionType] || b.confidence - a.confidence);
 
-  return { items: found.slice(0, 6), highlights, usedExternalAi, activeTopics };
+  return {
+    items: found.slice(0, 6),
+    highlights,
+    usedExternalAi,
+    activeTopics,
+    correctedSentence: cleanSentence,
+    corrections: corr.changes,
+  };
 }

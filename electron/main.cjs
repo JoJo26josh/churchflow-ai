@@ -9,6 +9,7 @@ if (!app.requestSingleInstanceLock()) {
 
 let mainWindow = null;
 let projectorWindow = null;
+let stageWindow = null;
 let lastLiveState = null;
 
 function getConfigFile() {
@@ -189,6 +190,44 @@ ipcMain.handle('churchflow:close-projector', () => {
   if (projectorWindow && !projectorWindow.isDestroyed()) {
     projectorWindow.close();
     projectorWindow = null;
+  }
+  return { ok: true };
+});
+
+ipcMain.handle('churchflow:open-stage', (_ev, displayId) => {
+  const all = screen.getAllDisplays();
+  const target = all.find((d) => d.id === displayId) || all[0];
+  if (stageWindow && !stageWindow.isDestroyed()) {
+    stageWindow.setBounds(target.bounds);
+    stageWindow.show();
+    stageWindow.focus();
+    return { ok: true, displayId: target.id };
+  }
+  stageWindow = new BrowserWindow({
+    x: target.bounds.x + 24,
+    y: target.bounds.y + 24,
+    width: Math.min(1280, target.bounds.width - 48),
+    height: Math.min(720, target.bounds.height - 48),
+    backgroundColor: '#05080f',
+    title: 'ChurchFlow AI — Stage Display',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  stageWindow.setMenuBarVisibility(false);
+  stageWindow.loadURL(`file://${path.join(__dirname, '../dist/index.html')}#/stage`);
+  stageWindow.on('closed', () => {
+    stageWindow = null;
+  });
+  return { ok: true, displayId: target.id };
+});
+
+ipcMain.handle('churchflow:close-stage', () => {
+  if (stageWindow && !stageWindow.isDestroyed()) {
+    stageWindow.close();
+    stageWindow = null;
   }
   return { ok: true };
 });

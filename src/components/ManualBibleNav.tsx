@@ -12,7 +12,9 @@ import {
   RefreshCw,
   AlertTriangle,
   CheckCircle2,
+  Star,
 } from 'lucide-react';
+import { makeFavoriteId } from '../services/favoritesStore';
 import {
   getAvailableBooks,
   getChapterVerses,
@@ -26,6 +28,7 @@ import type {
   BibleDbStatus,
   BibleTranslation,
   BibleVerse,
+  FavoriteScripture,
   ScriptureGroup,
 } from '../types/app';
 
@@ -36,6 +39,16 @@ interface ManualBibleNavProps {
   selectedChapter: number;
   selectedVerse: number;
   dbStatus: BibleDbStatus;
+  favorites: FavoriteScripture[];
+  onToggleFavorite: (entry: {
+    reference: string;
+    book: string;
+    chapter: number;
+    verseStart: number;
+    verseEnd: number;
+    translation: string;
+    text: string;
+  }) => void;
   onRetryDb: () => Promise<void>;
   onChangePosition: (pos: {
     translation: string;
@@ -56,6 +69,8 @@ export const ManualBibleNav: React.FC<ManualBibleNavProps> = ({
   selectedChapter,
   selectedVerse,
   dbStatus,
+  favorites,
+  onToggleFavorite,
   onRetryDb,
   onChangePosition,
   onSelectVersePreview,
@@ -635,26 +650,51 @@ export const ManualBibleNav: React.FC<ManualBibleNavProps> = ({
                 Close
               </button>
             </div>
-            {kwResults.map((v) => (
-              <button
-                key={v.id}
-                type="button"
-                onClick={async () => {
-                  const grp = await lookupScriptureGroup(selectedTranslation, v.book, v.chapter, v.verse);
-                  if (grp) await resolveAndApplyGroup(grp, false, true);
-                }}
-                onDoubleClick={async () => {
-                  const grp = await lookupScriptureGroup(selectedTranslation, v.book, v.chapter, v.verse);
-                  if (grp) await resolveAndApplyGroup(grp, true, true);
-                }}
-                className="flex w-full items-start gap-2 rounded-md px-2 py-1 text-left hover:bg-charcoal-800/80"
-              >
-                <span className="shrink-0 font-mono text-[10.5px] font-semibold text-indigo-300">
-                  {v.book} {v.chapter}:{v.verse}
-                </span>
-                <span className="line-clamp-1 text-[11.5px] text-slate-200">{v.text}</span>
-              </button>
-            ))}
+            {kwResults.map((v) => {
+              const refStr = `${v.book} ${v.chapter}:${v.verse}`;
+              const isFav = favorites.some((f) => f.id === makeFavoriteId(selectedTranslation, refStr));
+              return (
+                <div key={v.id} className="flex items-center gap-1 rounded-md px-1 hover:bg-charcoal-800/80">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const grp = await lookupScriptureGroup(selectedTranslation, v.book, v.chapter, v.verse);
+                      if (grp) await resolveAndApplyGroup(grp, false, true);
+                    }}
+                    onDoubleClick={async () => {
+                      const grp = await lookupScriptureGroup(selectedTranslation, v.book, v.chapter, v.verse);
+                      if (grp) await resolveAndApplyGroup(grp, true, true);
+                    }}
+                    className="flex flex-1 items-start gap-2 px-1 py-1 text-left"
+                  >
+                    <span className="shrink-0 font-mono text-[10.5px] font-semibold text-indigo-300">
+                      {refStr}
+                    </span>
+                    <span className="line-clamp-1 text-[11.5px] text-slate-200">{v.text}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleFavorite({
+                        reference: refStr,
+                        book: v.book,
+                        chapter: v.chapter,
+                        verseStart: v.verse,
+                        verseEnd: v.verse,
+                        translation: selectedTranslation,
+                        text: v.text,
+                      });
+                    }}
+                    aria-label={isFav ? `Remove ${refStr} from favourites` : `Add ${refStr} to favourites`}
+                    title={isFav ? 'Remove from Favourites' : 'Save to Favourites'}
+                    className={`shrink-0 rounded p-1 ${isFav ? 'text-amber-300' : 'text-slate-500 hover:text-amber-300'}`}
+                  >
+                    <Star className={`h-3 w-3 ${isFav ? 'fill-amber-300' : ''}`} />
+                  </button>
+                </div>
+              );
+            })}
           </div>
         )}
 
@@ -675,27 +715,56 @@ export const ManualBibleNav: React.FC<ManualBibleNavProps> = ({
           ) : (
             verses.map((v) => {
               const isSelected = v.verse === selectedVerse;
+              const refStr = `${v.book} ${v.chapter}:${v.verse}`;
+              const isFav = favorites.some((f) => f.id === makeFavoriteId(selectedTranslation, refStr));
               return (
-                <button
+                <div
                   key={v.id}
-                  ref={isSelected ? activeVerseRef : null}
-                  type="button"
-                  onClick={() => handleSelectVerseRow(v)}
-                  className={`flex w-full items-start gap-2.5 px-3 py-2 text-left transition-colors ${
+                  className={`flex items-start gap-1 pr-2 transition-colors ${
                     isSelected
                       ? 'bg-indigo-500/20 text-white border-l-2 border-indigo-400'
                       : 'text-slate-300 hover:bg-charcoal-850/90 border-l-2 border-transparent'
                   }`}
                 >
-                  <span
-                    className={`mt-0.5 w-6 shrink-0 font-mono text-[11px] font-semibold tabular-nums ${
-                      isSelected ? 'text-indigo-300' : 'text-slate-500'
+                  <button
+                    ref={isSelected ? activeVerseRef : null}
+                    type="button"
+                    onClick={() => handleSelectVerseRow(v)}
+                    aria-selected={isSelected}
+                    className="flex flex-1 items-start gap-2.5 px-3 py-2 text-left"
+                  >
+                    <span
+                      className={`mt-0.5 w-6 shrink-0 font-mono text-[11px] font-semibold tabular-nums ${
+                        isSelected ? 'text-indigo-300' : 'text-slate-500'
+                      }`}
+                    >
+                      {v.verse}
+                    </span>
+                    <span className="font-serif text-[13px] leading-relaxed">{v.text}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleFavorite({
+                        reference: refStr,
+                        book: v.book,
+                        chapter: v.chapter,
+                        verseStart: v.verse,
+                        verseEnd: v.verse,
+                        translation: selectedTranslation,
+                        text: v.text,
+                      });
+                    }}
+                    aria-label={isFav ? `Remove ${refStr} from favourites` : `Add ${refStr} to favourites`}
+                    title={isFav ? 'Remove from Favourites' : 'Save to Favourites'}
+                    className={`mt-2 shrink-0 rounded p-1 transition ${
+                      isFav ? 'text-amber-300' : 'text-slate-500 hover:text-amber-300'
                     }`}
                   >
-                    {v.verse}
-                  </span>
-                  <span className="font-serif text-[13px] leading-relaxed">{v.text}</span>
-                </button>
+                    <Star className={`h-3.5 w-3.5 ${isFav ? 'fill-amber-300' : ''}`} />
+                  </button>
+                </div>
               );
             })
           )}
