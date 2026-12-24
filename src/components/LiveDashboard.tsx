@@ -118,11 +118,13 @@ import { TranslationsModal } from './TranslationsModal';
 import { SettingsModal } from './SettingsModal';
 import { RemoteHostModal } from './RemoteHostModal';
 import { OutputsModal } from './OutputsModal';
+import { LicenseModal, LICENSE_STORAGE_KEY } from './LicenseModal';
 import { Logo } from './Logo';
 import { useToast } from '../context/ToastContext';
 import { loadFavorites, makeFavoriteId, toggleFavorite } from '../services/favoritesStore';
 import { recordDiagnostic } from '../services/diagnostics';
 import { correctBibleTranscript } from '../engines/bibleSpeechCorrector';
+import { getTranslationDisplayName } from '../engines/translationAliases';
 import { CloudRemoteHost } from '../engines/cloudRemoteHost';
 import { loadOutputsConfig, saveOutputsConfig, subscribeOutputsConfig } from '../services/outputsStore';
 
@@ -251,6 +253,7 @@ export const LiveDashboard: React.FC = () => {
   const [outputs, setOutputs] = useState<OutputScreenConfig[]>(() => loadOutputsConfig());
   const outputsRef = useRef<OutputScreenConfig[]>(outputs);
   outputsRef.current = outputs;
+  const activateProjRef = useRef<() => Promise<void>>(async () => {});
   const [detectionStatuses, setDetectionStatuses] = useState<Record<string, RemoteDetectionStatus>>({});
   const detectionStatusesRef = useRef<Record<string, RemoteDetectionStatus>>(detectionStatuses);
   detectionStatusesRef.current = detectionStatuses;
@@ -262,6 +265,41 @@ export const LiveDashboard: React.FC = () => {
   stageStateRef.current = stageState;
   const [ndiStatus, setNdiStatus] = useState<NdiStatusInfo | null>(null);
   const [ndiLoading, setNdiLoading] = useState(false);
+
+  // First-launch Licence Agreement (shows actual MIT LICENSE text; remembers acceptance across restarts)
+  const [showLicense, setShowLicense] = useState(false);
+  const [licenseText, setLicenseText] = useState<string>('');
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+
+  useEffect(() => {
+    const onOnline = () => setIsOnline(true);
+    const onOffline = () => setIsOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    if (window.churchflowDesktop?.getLicenseState) {
+      window.churchflowDesktop
+        .getLicenseState()
+        .then((st) => {
+          setLicenseText(st.text || '');
+          if (!st.accepted) setShowLicense(true);
+        })
+        .catch(() => {});
+    } else {
+      try {
+        if (localStorage.getItem(LICENSE_STORAGE_KEY) !== 'accepted') {
+          setShowLicense(true);
+        }
+      } catch {
+        // ignore storage restrictions
+      }
+    }
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
 
   // Track recent auto-displayed passages so Automatic Mode never repeats the same scripture
   const recentAutoDisplayedRef = useRef<Map<string, number>>(new Map());
@@ -554,7 +592,7 @@ export const LiveDashboard: React.FC = () => {
           : (liveStateRef.current.scripture || staged);
         await pushLiveScripture(target, { projectionOn: true, screenOn: true, live: true, blanked: false });
         if (window.churchflowDesktop?.openOutput && cmd.action !== 'screen-on') {
-          await activateProjectionOutputs();
+          await activateProjRef.current();
         }
         setPendingVoiceNav(null);
         recordDiagnostic({
@@ -579,6 +617,80 @@ export const LiveDashboard: React.FC = () => {
           outcome: 'executed',
         });
         notify(`Voice command: ${cmd.reason}`, 'info');
+        return;
+      }
+      if (cmd.action === 'switch-translation' && cmd.translationCode) {
+        const targetCode = cmd.translationCode.toUpperCase();
+        const targetName = cmd.translationName || getTranslationDisplayName(targetCode);
+        const installedList = await listTranslations();
+        const found = installedList.find((t) => t.code.toUpperCase() === targetCode);
+        if (!found) {
+          const msg = `${targetCode} (${targetName}) is not installed locally. Import an authorized copy in Translations to use it.`;
+          setPendingVoiceNav(null);
+          recordDiagnostic({
+            originalTranscript: diagRaw,
+            correctedTranscript: diagCorr,
+            detectedCommand: cmd.action,
+            confidence: cmd.confidence,
+            outcome: 'error',
+            error: msg,
+          });
+          notify(msg, 'info');
+          return;
+        }
+        try {
+          await ensureTranslationReady(found.code);
+          await reloadDbMeta();
+          await updatePrefs({ defaultTranslation: found.code });
+          // Preserve current book, chapter, and verse across translation switch!
+          const posGrp = await lookupScriptureGroup(
+            found.code,
+            cur.book,
+            cur.chapter,
+            cur.verseStart,
+            cur.verseEnd
+          );
+          if (posGrp) {
+            const scr = {
+              reference: posGrp.reference,
+              translation: posGrp.translation,
+              text: posGrp.text,
+              book: posGrp.book,
+              chapter: posGrp.chapter,
+              verseStart: posGrp.verseStart,
+              verseEnd: posGrp.verseEnd,
+            };
+            setStaged(scr);
+            if (liveStateRef.current.isLive || liveStateRef.current.projectionOn) {
+              await pushLiveScripture(scr, {
+                projectionOn: liveStateRef.current.projectionOn ?? true,
+                screenOn: liveStateRef.current.screenOn ?? true,
+              });
+            }
+          }
+          setPendingVoiceNav(null);
+          recordDiagnostic({
+            originalTranscript: diagRaw,
+            correctedTranscript: diagCorr,
+            detectedCommand: cmd.action,
+            detectedReference: posGrp?.reference,
+            confidence: cmd.confidence,
+            outcome: 'executed',
+          });
+          notify(`Switched Bible translation to ${found.code} (${found.name}).`, 'success');
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : `Could not load ${found.code}`;
+          setPendingVoiceNav(null);
+          recordDiagnostic({
+            originalTranscript: diagRaw,
+            correctedTranscript: diagCorr,
+            detectedCommand: cmd.action,
+            confidence: cmd.confidence,
+            outcome: 'error',
+            error: errMsg,
+          });
+          notify(errMsg, 'error');
+        }
         return;
       }
       if (cmd.action === 'goto-reference' && cmd.reference) {
@@ -666,7 +778,7 @@ export const LiveDashboard: React.FC = () => {
       });
       notify(`Voice nav: ${grp.reference}`, 'success');
     },
-    [notify, pushLiveScripture, staged, updatePrefs]
+    [notify, pushLiveScripture, reloadDbMeta, staged, updatePrefs]
   );
 
   const handleToggleFavorite = useCallback(
@@ -765,7 +877,7 @@ export const LiveDashboard: React.FC = () => {
         sentence: text,
         recentContext: contextRef.current,
         translationCode: prefsRef.current.defaultTranslation,
-        enableExternalAi: Boolean(aiStatus?.hasOpenAiKey),
+        enableExternalAi: Boolean(aiStatus?.hasOpenAiKey && navigator.onLine),
       });
 
       if (result.activeTopics.length > 0) setActiveTopics(result.activeTopics);
@@ -1301,6 +1413,7 @@ export const LiveDashboard: React.FC = () => {
       if (win) win.focus();
     }
   }, []);
+  activateProjRef.current = activateProjectionOutputs;
 
   // Helper to broadcast fresh host state to all paired phone/iPad remotes (local LAN WS + Cloud P2P WebRTC)
   const buildRemoteSyncSnapshot = useCallback(() => {
@@ -2793,6 +2906,36 @@ export const LiveDashboard: React.FC = () => {
                           <span className="font-mono text-[10px] font-semibold text-emerald-400">
                             {item.confidence}%
                           </span>
+                          <span className="rounded border border-slate-600/60 bg-charcoal-900/70 px-1.5 py-0.5 font-mono text-[9px] text-slate-300">
+                            {item.detectionType === 'exact_reference' || item.detectionType === 'exact_quotation'
+                              ? 'EXPLICIT'
+                              : 'CONTEXTUAL'}
+                          </span>
+                          {(() => {
+                            const rawSt = detectionStatuses[item.id];
+                            const stLabel = isOnAir
+                              ? 'Displayed'
+                              : rawSt === 'approved'
+                                ? 'Approved'
+                                : rawSt === 'rejected'
+                                  ? 'Rejected'
+                                  : rawSt === 'displayed'
+                                    ? 'Displayed'
+                                    : 'Pending';
+                            const stCls =
+                              stLabel === 'Displayed'
+                                ? 'border-red-500/40 bg-red-500/15 text-red-200'
+                                : stLabel === 'Approved'
+                                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                                  : stLabel === 'Rejected'
+                                    ? 'border-slate-500/40 bg-slate-500/15 text-slate-300'
+                                    : 'border-amber-500/40 bg-amber-500/15 text-amber-200';
+                            return (
+                              <span className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${stCls}`}>
+                                {stLabel}
+                              </span>
+                            );
+                          })()}
                           {isOnAir && (
                             <span className="rounded bg-red-600 px-1.5 py-0.5 font-mono text-[9px] font-bold text-white">
                               ON AIR
@@ -3567,12 +3710,18 @@ export const LiveDashboard: React.FC = () => {
           audioActive: isListening,
           speechEngine:
             prefs.speechProvider === 'deepgram-ws' && aiStatus?.hasDeepgramKey
-              ? 'Deepgram Streaming (Online)'
-              : 'Web Speech API (Browser; online service on most browsers)',
+              ? isOnline
+                ? 'Deepgram Streaming (Online)'
+                : 'Deepgram Offline — Internet unavailable'
+              : isOnline
+                ? 'Web Speech API (Browser; online service on most browsers)'
+                : 'Offline — Browser Web Speech unavailable without internet',
           aiStatusText: aiStatus?.hasOpenAiKey
-            ? `OpenAI Connected (${aiStatus.openAiModel || 'gpt-4o-mini'})`
+            ? isOnline
+              ? `OpenAI Connected (${aiStatus.openAiModel || 'gpt-4o-mini'})`
+              : 'Offline — Cloud AI unavailable; Local Bible Engine Active'
             : 'Local Offline Bible Engine Active (no key required)',
-          bibleDbText: `${dbStatus.readiness.toUpperCase()} · ${dbStatus.verseCount.toLocaleString()} verses (${prefs.defaultTranslation})`,
+          bibleDbText: `${dbStatus.readiness.toUpperCase()} · ${dbStatus.verseCount.toLocaleString()} verses (${prefs.defaultTranslation}) · ${isOnline ? 'Online' : 'Offline Mode'}`,
           projectorStatusText: liveState.isLive
             ? liveState.isBlanked
               ? 'Blanked / Screen Off'
@@ -3583,6 +3732,22 @@ export const LiveDashboard: React.FC = () => {
             : 'Stopped / Disabled',
         }}
         notify={notify}
+      />
+
+      <LicenseModal
+        open={showLicense}
+        licenseText={licenseText}
+        onAccept={async () => {
+          try {
+            localStorage.setItem(LICENSE_STORAGE_KEY, 'accepted');
+          } catch {
+            // ignore
+          }
+          if (window.churchflowDesktop?.acceptLicense) {
+            await window.churchflowDesktop.acceptLicense().catch(() => {});
+          }
+          setShowLicense(false);
+        }}
       />
     </div>
   );

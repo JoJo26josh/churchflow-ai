@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type { AiProviderStatus, AppPreferences, BibleTranslation, DesktopDisplayInfo } from '../types/app';
 import { DiagnosticsPanel, type SystemDiagnosticSnapshot } from './DiagnosticsPanel';
+import { addCustomTranslationAlias } from '../engines/translationAliases';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -57,6 +58,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [openAiBaseUrl, setOpenAiBaseUrl] = useState('https://api.openai.com/v1');
   const [openAiModel, setOpenAiModel] = useState('gpt-4o-mini');
   const [savingKeys, setSavingKeys] = useState(false);
+  const [aliasCode, setAliasCode] = useState('KJV');
+  const [aliasPhrase, setAliasPhrase] = useState('');
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+
+  useEffect(() => {
+    const up = () => setIsOnline(true);
+    const down = () => setIsOnline(false);
+    window.addEventListener('online', up);
+    window.addEventListener('offline', down);
+    return () => {
+      window.removeEventListener('online', up);
+      window.removeEventListener('offline', down);
+    };
+  }, []);
 
   useEffect(() => {
     if (aiStatus?.openAiModel) setOpenAiModel(aiStatus.openAiModel);
@@ -336,6 +353,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {/* Optional Protected AI & Streaming STT Providers */}
           <form onSubmit={handleSaveAiKeys} className="rounded-xl border border-charcoal-750 bg-charcoal-850 p-4 space-y-3">
+            {!isOnline && (
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                <strong>Offline Mode:</strong> Internet is disconnected. Cloud AI (OpenAI, Deepgram, Cloud P2P Remote) is unavailable. Local Bible DB, search, favourites, projector presentation, LAN Wi-Fi remote, and local AI detection remain fully active offline.
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Cpu className="h-4 w-4 text-purple-400" />
@@ -419,6 +441,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </form>
 
           <DiagnosticsPanel snapshot={diagnosticsSnapshot} />
+
+          {/* Custom Voice Translation Aliases */}
+          <section className="rounded-xl border border-charcoal-750 bg-charcoal-850 p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-white">Voice Translation Aliases</span>
+              <span className="text-[10px] text-slate-400">Built-in: KJV, ASV, WEB, NIV, NKJV, ESV, AMP, NLT, NASB, CSB, MSG, RSV, NRSV</span>
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Add extra spoken names or STT corrections (e.g. <code className="text-indigo-300">king jimmy</code> → <code className="text-indigo-300">KJV</code>). Switching only succeeds for translations actually installed locally.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                placeholder="Translation code (e.g. KJV)"
+                value={aliasCode}
+                onChange={(e) => setAliasCode(e.target.value.toUpperCase())}
+                className="w-28 rounded-lg border border-charcoal-600 bg-charcoal-900 px-2.5 py-1.5 font-mono text-xs text-white"
+              />
+              <input
+                type="text"
+                placeholder="Spoken phrase (e.g. king jimmy)"
+                value={aliasPhrase}
+                onChange={(e) => setAliasPhrase(e.target.value)}
+                className="flex-1 min-w-[160px] rounded-lg border border-charcoal-600 bg-charcoal-900 px-2.5 py-1.5 text-xs text-white"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  if (!aliasCode.trim() || !aliasPhrase.trim()) return;
+                  addCustomTranslationAlias(aliasCode.trim(), aliasPhrase.trim());
+                  setAliasPhrase('');
+                  notify(`Saved voice alias "${aliasPhrase.trim()}" → ${aliasCode.trim()}`, 'success');
+                }}
+                className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+              >
+                Add Alias
+              </button>
+            </div>
+          </section>
 
           <div className="flex items-center justify-between border-t border-charcoal-750/70 pt-3 text-[11px] text-slate-500">
             <span>ChurchFlow AI v2.0</span>

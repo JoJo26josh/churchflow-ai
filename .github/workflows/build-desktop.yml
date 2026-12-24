@@ -18,19 +18,19 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            cmd: npm run desktop:win
+            cmd: npm run desktop:build:win
             artifact: ChurchFlow-AI-Windows
             files: |
               release-installers/*.exe
               release-installers/*.blockmap
           - os: macos-latest
-            cmd: npm run desktop:mac
+            cmd: npm run desktop:build:mac
             artifact: ChurchFlow-AI-macOS
             files: |
               release-installers/*.dmg
               release-installers/*.zip
           - os: ubuntu-latest
-            cmd: npm run desktop:linux
+            cmd: npm run desktop:build:linux
             artifact: ChurchFlow-AI-Linux
             files: |
               release-installers/*.AppImage

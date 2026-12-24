@@ -1,6 +1,6 @@
 appId: ai.churchflow.desktop
 productName: ChurchFlow AI
-copyright: Copyright © 2026 ChurchFlow AI
+copyright: Copyright (c) 2026 JoJo26josh
 directories:
   output: release-installers
   buildResources: electron/assets
@@ -8,6 +8,7 @@ files:
   - dist/**/*
   - electron/**/*
   - package.json
+  - LICENSE
   - "!electron/assets/*.icns"
 win:
   icon: electron/assets/icon.ico

@@ -1,6 +1,7 @@
 import type { VoiceNavCommand } from '../types/app';
 import { detectSpokenReferences } from './referenceDetector';
 import { correctBibleTranscript } from './bibleSpeechCorrector';
+import { resolveSpokenTranslationAlias } from './translationAliases';
 import { parseBibleReference, validateAndCanonicalizeBook } from '../lib/bibleData';
 
 // Dedicated Natural-Language Voice Navigation Engine.
@@ -204,6 +205,29 @@ export function detectVoiceNavCommand(rawUtterance: string): VoiceNavCommand | n
     }
     return false;
   };
+
+  // 0) Voice-controlled Bible translation switching (strictly gated on explicit command verbs so sermon words never misfire!)
+  const transMatch = normalized.match(
+    /^(?:can\s+(?:we|you)\s+|could\s+(?:we|you)\s+|would\s+you\s+|let'?s\s+)?(?:change\s+(?:back\s+)?to|switch\s+(?:back\s+)?to|go\s+back\s+to|move\s+to|use|get|show\s+(?:this|it)\s+in|read\s+(?:this|it)\s+in|display\s+(?:this|it)\s+in|put\s+(?:this|it)\s+in|open\s+(?:this|it)\s+in)\s+(?:the\s+)?(.+?)$/i
+  );
+  if (transMatch && transMatch[1]) {
+    const aliasHit = resolveSpokenTranslationAlias(transMatch[1], { verbGated: true });
+    if (aliasHit) {
+      const fp = `trans::${aliasHit.code}`;
+      if (isDuplicate(fp)) return null;
+      return {
+        id: makeId(`trans-${aliasHit.code}`),
+        action: 'switch-translation',
+        translationCode: aliasHit.code,
+        translationName: aliasHit.name,
+        confidence: 96,
+        spokenText: clean,
+        reason: `Voice translation command: Switch to ${aliasHit.code} (${aliasHit.name})`,
+        ambiguous: false,
+        detectedAt: nowIso,
+      };
+    }
+  }
 
   // 1) Intent match against normalized conversational command sentence (plus raw stripped form)
   for (const pat of STRICT_COMMAND_PATTERNS) {

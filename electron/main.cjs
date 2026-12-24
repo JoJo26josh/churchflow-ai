@@ -354,6 +354,44 @@ ipcMain.handle('churchflow:get-ai-status', () => {
   };
 });
 
+function getLicenseAcceptFile() {
+  return path.join(app.getPath('userData'), 'churchflow-ai-license.json');
+}
+
+ipcMain.handle('churchflow:get-license-state', () => {
+  let accepted = false;
+  try {
+    const f = getLicenseAcceptFile();
+    if (fs.existsSync(f)) {
+      const parsed = JSON.parse(fs.readFileSync(f, 'utf8'));
+      accepted = Boolean(parsed?.accepted);
+    }
+  } catch {
+    accepted = false;
+  }
+  let text = '';
+  try {
+    const licPath = path.join(__dirname, '..', 'LICENSE');
+    if (fs.existsSync(licPath)) text = fs.readFileSync(licPath, 'utf8');
+  } catch {
+    text = '';
+  }
+  return { accepted, text };
+});
+
+ipcMain.handle('churchflow:accept-license', () => {
+  try {
+    fs.writeFileSync(
+      getLicenseAcceptFile(),
+      JSON.stringify({ accepted: true, acceptedAt: new Date().toISOString() }, null, 2),
+      { mode: 0o600 }
+    );
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+});
+
 ipcMain.handle('churchflow:save-ai-config', (_ev, incoming) => {
   const existing = readConfig();
   const next = {

@@ -15,6 +15,7 @@ export const ASPECT_PRESETS: Array<{
   orientation: 'landscape' | 'portrait';
 }> = [
   { label: '16 × 9 (HD/LED)', sizeMode: 'ratio', width: 16, height: 9, orientation: 'landscape' },
+  { label: '16 × 10 (Widescreen)', sizeMode: 'ratio', width: 16, height: 10, orientation: 'landscape' },
   { label: '4 × 3 (Projector)', sizeMode: 'ratio', width: 4, height: 3, orientation: 'landscape' },
   { label: '8 × 6 (Hall Wall)', sizeMode: 'ratio', width: 8, height: 6, orientation: 'landscape' },
   { label: '10 × 7 (Stage Screen)', sizeMode: 'ratio', width: 10, height: 7, orientation: 'landscape' },

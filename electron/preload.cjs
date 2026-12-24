@@ -17,6 +17,8 @@ contextBridge.exposeInMainWorld('churchflowDesktop', {
     ipcRenderer.on('churchflow:displays-changed', listener);
     return () => ipcRenderer.removeListener('churchflow:displays-changed', listener);
   },
+  getLicenseState: () => ipcRenderer.invoke('churchflow:get-license-state'),
+  acceptLicense: () => ipcRenderer.invoke('churchflow:accept-license'),
   sendLiveState: (state) => ipcRenderer.send('churchflow:send-live-state', state),
   onLiveState: (cb) => {
     const listener = (_ev, state) => cb(state);

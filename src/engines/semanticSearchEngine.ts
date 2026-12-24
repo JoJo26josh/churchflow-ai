@@ -252,16 +252,32 @@ export async function analyzeTranscriptUtterance(params: {
     }
   }
 
-  // 3) Fast inverted-index quotation & semantic TF-IDF search across active translation DB
+  // 3) Full-Bible inverted-index quotation, semantic TF-IDF & multi-verse chapter cluster search
+  // Searches ALL 31,102 verses across ALL 1,189 chapters of the active Bible database (never just a small list!)
   const { verses, idf, postings, tokenCounts } = await getSemanticIndex(translationCode);
-  if (sentenceTokens.length >= 4) {
-    const uniqQuery = Array.from(new Set(sentenceTokens));
+  const stemLite = (tk: string): string => {
+    if (tk.length <= 4) return tk;
+    return tk.replace(/(?:ings|ing|ers|ies|ied|ed|es|s)$/i, (m) => (m === 'ies' || m === 'ied' ? 'y' : ''));
+  };
+  const contextWindowTokens = tokenize(
+    [...recentContext.slice(-2), cleanSentence].join(' ')
+  );
+  const queryBaseTokens = sentenceTokens.length >= 4 ? sentenceTokens : contextWindowTokens;
+  if (queryBaseTokens.length >= 3) {
+    const expanded = new Set<string>();
+    for (const tk of queryBaseTokens) {
+      expanded.add(tk);
+      const st = stemLite(tk);
+      if (st.length >= 3) expanded.add(st);
+    }
+    const uniqQuery = Array.from(expanded);
     let qWeightSum = 0;
     const hitAccum = new Map<number, { hits: number; weight: number }>();
+    const chapterScore = new Map<string, { score: number; idxs: number[] }>();
 
     for (const tk of uniqQuery) {
       const list = postings.get(tk);
-      if (!list || list.length > 2200) continue;
+      if (!list || list.length > 2600) continue;
       const w = idf.get(tk) || 1;
       qWeightSum += w * w;
       for (let j = 0; j < list.length; j++) {
@@ -279,11 +295,22 @@ export async function analyzeTranscriptUtterance(params: {
     const scoredVerses: Array<{ verse: BibleVerse; quoteScore: number; cosine: number }> = [];
     if (qWeightSum > 0) {
       for (const [idx, acc] of hitAccum.entries()) {
+        if (acc.hits >= 2) {
+          const v = verses[idx];
+          const chKey = `${v.book}::${v.chapter}`;
+          const prevCh = chapterScore.get(chKey);
+          if (prevCh) {
+            prevCh.score += acc.weight;
+            prevCh.idxs.push(idx);
+          } else {
+            chapterScore.set(chKey, { score: acc.weight, idxs: [idx] });
+          }
+        }
         if (acc.hits < 3) continue; // strict anti-noise threshold
         const vtCount = tokenCounts[idx] || 4;
-        const quoteScore = uniqQuery.length >= 4 ? acc.hits / Math.max(4, Math.min(uniqQuery.length, vtCount)) : 0;
+        const quoteScore = sentenceTokens.length >= 4 ? acc.hits / Math.max(4, Math.min(sentenceTokens.length, vtCount)) : 0;
         const cosine = acc.weight / Math.sqrt(qWeightSum * Math.max(1, vtCount * 8));
-        if (quoteScore >= 0.62 || (acc.hits >= 4 && cosine >= 0.50)) {
+        if (quoteScore >= 0.58 || (acc.hits >= 3 && cosine >= 0.48)) {
           scoredVerses.push({ verse: verses[idx], quoteScore, cosine });
         }
       }
@@ -300,9 +327,33 @@ export async function analyzeTranscriptUtterance(params: {
         isQuote ? 'exact_quotation' : 'semantic_match',
         conf,
         isQuote
-          ? `High wording match (${Math.round(sv.quoteScore * 100)}% token overlap with verse)`
-          : `Semantic match in ${translationCode.toUpperCase()} (${Math.round(Math.min(98, sv.cosine * 135))}% relevance)`
+          ? `High wording match (${Math.round(sv.quoteScore * 100)}% token overlap with ${translationCode.toUpperCase()} DB)`
+          : `Bible DB context match in ${translationCode.toUpperCase()} (${Math.round(Math.min(98, sv.cosine * 135))}% relevance)`
       );
+    }
+
+    // Chapter-cluster narrative fallback across ALL 1,189 chapters when concept graph didn't match
+    if (conceptHits.length === 0 && scoredVerses.length === 0 && chapterScore.size > 0) {
+      const topChapters = Array.from(chapterScore.entries())
+        .filter(([, c]) => c.idxs.length >= 2)
+        .sort((a, b) => b[1].score - a[1].score)
+        .slice(0, 2);
+      for (const [, chData] of topChapters) {
+        const sortedIdxs = [...chData.idxs].sort(
+          (ia, ib) => (hitAccum.get(ib)?.weight || 0) - (hitAccum.get(ia)?.weight || 0)
+        );
+        const lead = sortedIdxs[0] !== undefined ? verses[sortedIdxs[0]] : undefined;
+        if (!lead) continue;
+        const grp = await lookupScriptureGroup(translationCode, lead.book, lead.chapter, lead.verse);
+        if (grp) {
+          pushCandidate(
+            grp,
+            'semantic_match',
+            Math.min(82, 58 + chData.idxs.length * 6),
+            `Contextual cluster in ${lead.book} ${lead.chapter} (${chData.idxs.length} matching verses in ${translationCode.toUpperCase()} DB)`
+          );
+        }
+      }
     }
   }
 

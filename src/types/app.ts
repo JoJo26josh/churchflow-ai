@@ -172,6 +172,7 @@ export type VoiceNavAction =
   | 'screen-on'
   | 'screen-off'
   | 'display-current'
+  | 'switch-translation'
   | 'goto-reference';
 
 export interface VoiceNavCommand {
@@ -181,6 +182,8 @@ export interface VoiceNavCommand {
   spokenText: string;
   reason: string;
   ambiguous?: boolean;
+  translationCode?: string;
+  translationName?: string;
   reference?: {
     book: string;
     chapter: number;
@@ -442,6 +445,8 @@ export interface ChurchFlowDesktopBridge {
     alwaysOnTop?: boolean;
   }) => Promise<{ ok: boolean }>;
   onDisplaysChanged: (cb: (displays: DesktopDisplayInfo[]) => void) => () => void;
+  getLicenseState: () => Promise<{ accepted: boolean; text: string }>;
+  acceptLicense: () => Promise<{ ok: boolean }>;
   sendLiveState: (state: LiveOutputState) => void;
   onLiveState: (cb: (state: LiveOutputState) => void) => () => void;
   getAiStatus: () => Promise<AiProviderStatus>;
